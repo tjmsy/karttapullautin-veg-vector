@@ -13,11 +13,27 @@ impl<T> Vec2D<T> {
     where
         T: Clone,
     {
-        Vec2D {
-            data: vec![default; w * h].into(),
+        Self::try_new(w, h, default).expect("could not allocate Vec2D")
+    }
+
+    pub fn try_new(w: usize, h: usize, default: T) -> std::io::Result<Vec2D<T>>
+    where
+        T: Clone,
+    {
+        let len = w.checked_mul(h).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Vec2D dimensions overflow",
+            )
+        })?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(len).map_err(std::io::Error::other)?;
+        data.resize(len, default);
+        Ok(Vec2D {
+            data: data.into(),
             w,
             h,
-        }
+        })
     }
 
     pub fn width(&self) -> usize {
@@ -89,8 +105,15 @@ impl<T: FromToBytes> FromToBytes for Vec2D<T> {
         let w = usize::from_bytes(reader)?;
         let h = usize::from_bytes(reader)?;
 
-        let mut data = Vec::with_capacity(w * h);
-        for _ in 0..w * h {
+        let len = w.checked_mul(h).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Vec2D dimensions overflow the platform size",
+            )
+        })?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(len).map_err(std::io::Error::other)?;
+        for _ in 0..len {
             data.push(T::from_bytes(reader)?);
         }
 
@@ -123,6 +146,21 @@ mod tests {
         assert_eq!(vec2d.w, 3);
         assert_eq!(vec2d.h, 2);
         assert_eq!(vec2d.data, vec![0; 6].into());
+    }
+
+    #[test]
+    fn deserialization_rejects_dimensions_whose_product_overflows() {
+        let mut bytes = Vec::new();
+        usize::MAX.to_bytes(&mut bytes).unwrap();
+        2usize.to_bytes(&mut bytes).unwrap();
+        let error = Vec2D::<f64>::from_bytes(&mut bytes.as_slice()).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn constructor_rejects_dimensions_whose_product_overflows() {
+        assert!(std::panic::catch_unwind(|| Vec2D::<u8>::new(usize::MAX, 2, 0)).is_err());
+        assert!(Vec2D::<u8>::try_new(usize::MAX, 2, 0).is_err());
     }
 
     #[test]

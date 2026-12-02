@@ -4,6 +4,7 @@ use std::error::Error;
 use std::path::Path;
 
 use crate::config::Config;
+use crate::constants::{CONTOUR_CORNER_SNAP_M, ELEVATION_SNAP_M};
 use crate::geometry::{BinaryDxf, Bounds, Classification, Point2, Polylines};
 use crate::io::fs::FileSystem;
 use crate::io::heightmap::HeightMap;
@@ -20,6 +21,10 @@ pub fn xyz2heightmap(
     xyzfilein: &str, // this should be point cloud in
 ) -> Result<HeightMap, Box<dyn Error>> {
     info!("Generating heightmap...");
+    let scale = 2.0 * config.scalefactor;
+    if !(scale.is_finite() && scale > 0.0) {
+        return Err(anyhow::anyhow!("heightmap scale must be finite and positive").into());
+    }
 
     // read all points to find the bounding box
     let mut xmin: f64 = f64::MAX;
@@ -30,6 +35,7 @@ pub fn xyz2heightmap(
 
     let mut hmin: f64 = f64::MAX;
     let mut hmax: f64 = f64::MIN;
+    let mut point_count = 0usize;
 
     let xyz_file_in = tmpfolder.join(xyzfilein);
     let mut reader = XyzInternalReader::new(fs.open(&xyz_file_in)?)?;
@@ -38,6 +44,15 @@ pub fn xyz2heightmap(
             let x: f64 = r.x;
             let y: f64 = r.y;
             let h: f64 = r.z as f64;
+            if !(x.is_finite() && y.is_finite() && h.is_finite()) {
+                return Err(anyhow::anyhow!(
+                    "point cloud contains non-finite coordinates or elevation"
+                )
+                .into());
+            }
+            point_count = point_count
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("point cloud record count overflow"))?;
 
             if xmin > x {
                 xmin = x;
@@ -65,20 +80,36 @@ pub fn xyz2heightmap(
         }
     }
     drop(reader);
-
-    let scale = 2.0 * config.scalefactor;
+    if point_count == 0 {
+        return Err(anyhow::anyhow!("point cloud contains no points").into());
+    }
 
     // align bounding box to a grid with the required scale
     let xmin = (xmin / scale).floor() * scale;
     let ymin = (ymin / scale).floor() * scale;
     let xmax = (xmax / scale).ceil() * scale;
     let ymax = (ymax / scale).ceil() * scale;
+    if !(xmin.is_finite() && ymin.is_finite() && xmax.is_finite() && ymax.is_finite()) {
+        return Err(
+            anyhow::anyhow!("heightmap bounds exceed the supported coordinate range").into(),
+        );
+    }
 
-    let w: usize = ((xmax - xmin) / scale) as usize + 1;
-    let h: usize = ((ymax - ymin) / scale) as usize + 1;
+    let dimension = |min: f64, max: f64| -> anyhow::Result<usize> {
+        let cells = (max - min) / scale;
+        anyhow::ensure!(
+            cells.is_finite() && cells >= 0.0 && cells < usize::MAX as f64,
+            "heightmap dimensions exceed the supported range"
+        );
+        (cells as usize)
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("heightmap dimensions overflow"))
+    };
+    let w = dimension(xmin, xmax)?;
+    let h = dimension(ymin, ymax)?;
 
     // a two-dimensional vector of (sum, count) pairs for computing averages
-    let mut list_alt = Vec2D::new(w, h, (0f64, 0usize));
+    let mut list_alt = Vec2D::try_new(w, h, (0f64, 0usize))?;
 
     let mut reader = XyzInternalReader::new(fs.open(&xyz_file_in)?)?;
 
@@ -103,7 +134,7 @@ pub fn xyz2heightmap(
 
     drop(reader);
 
-    let mut avg_alt = Vec2D::new(w, h, f64::NAN);
+    let mut avg_alt = Vec2D::try_new(w, h, f64::NAN)?;
 
     for x in 0..list_alt.width() {
         for y in 0..list_alt.height() {
@@ -115,104 +146,9 @@ pub fn xyz2heightmap(
         }
     }
 
-    for x in 0..avg_alt.width() {
-        for y in 0..avg_alt.height() {
-            if avg_alt[(x, y)].is_nan() {
-                // interpolate altitude of pixel
-                // TODO: optimize to first clasify area then assign values
-                let mut i1 = x;
-                let mut i2 = x;
-                let mut j1 = y;
-                let mut j2 = y;
+    interpolate_altitude_gaps(&mut avg_alt);
 
-                while i1 > 0 && avg_alt[(i1, y)].is_nan() {
-                    i1 -= 1;
-                }
-
-                while i2 < w - 1 && avg_alt[(i2, y)].is_nan() {
-                    i2 += 1;
-                }
-
-                while j1 > 0 && avg_alt[(x, j1)].is_nan() {
-                    j1 -= 1;
-                }
-
-                while j2 < h - 1 && avg_alt[(x, j2)].is_nan() {
-                    j2 += 1;
-                }
-
-                let mut val1 = f64::NAN;
-                let mut val2 = f64::NAN;
-
-                if !avg_alt[(i1, y)].is_nan() && !avg_alt[(i2, y)].is_nan() {
-                    val1 = ((i2 - x) as f64 * avg_alt[(i1, y)]
-                        + (x - i1) as f64 * avg_alt[(i2, y)])
-                        / ((i2 - i1) as f64);
-                }
-
-                if !avg_alt[(x, j1)].is_nan() && !avg_alt[(x, j2)].is_nan() {
-                    val2 = ((j2 - y) as f64 * avg_alt[(x, j1)]
-                        + (y - j1) as f64 * avg_alt[(x, j2)])
-                        / ((j2 - j1) as f64);
-                }
-
-                if !val1.is_nan() && !val2.is_nan() {
-                    avg_alt[(x, y)] = (val1 + val2) / 2.0;
-                } else if !val1.is_nan() {
-                    avg_alt[(x, y)] = val1;
-                } else if !val2.is_nan() {
-                    avg_alt[(x, y)] = val2;
-                }
-            }
-        }
-    }
-
-    for x in 0..avg_alt.width() {
-        for y in 0..avg_alt.height() {
-            if avg_alt[(x, y)].is_nan() {
-                // second round of interpolation of altitude of pixel
-                let mut val: f64 = 0.0;
-                let mut c = 0;
-
-                // iterate 3x3 cell area around the pixel if possible
-                for x_idx in x.saturating_sub(1)..=(x + 1).min(avg_alt.width() - 1) {
-                    for y_idx in y.saturating_sub(1)..=(y + 1).min(avg_alt.height() - 1) {
-                        if !avg_alt[(x_idx, y_idx)].is_nan() {
-                            c += 1;
-                            val += avg_alt[(x_idx, y_idx)];
-                        }
-                    }
-                }
-
-                if c > 0 {
-                    avg_alt[(x, y)] = val / c as f64;
-                }
-            }
-        }
-    }
-
-    for x in 0..avg_alt.width() {
-        for y in 1..avg_alt.height() {
-            if avg_alt[(x, y)].is_nan() {
-                avg_alt[(x, y)] = avg_alt[(x, y - 1)];
-            }
-        }
-        for yy in 1..avg_alt.height() {
-            let y = avg_alt.height() - 1 - yy;
-            if avg_alt[(x, y)].is_nan() {
-                avg_alt[(x, y)] = avg_alt[(x, y + 1)];
-            }
-        }
-    }
-
-    // make sure we do not have any NaNs
-    for x in 0..avg_alt.width() {
-        for y in 0..avg_alt.height() {
-            if avg_alt[(x, y)].is_nan() {
-                panic!("heightmap should not have any nans, found NaN at ({x}, {y})");
-            }
-        }
-    }
+    fill_nan_values(&mut avg_alt);
 
     let hmap = HeightMap {
         xoffset: xmin,
@@ -222,6 +158,144 @@ pub fn xyz2heightmap(
     };
 
     Ok(hmap)
+}
+
+/// Interpolate missing values in scan order using the nearest already-available value on the
+/// left/up and the nearest original value on the right/down. The directional state preserves the
+/// existing cascading behavior while avoiding a search across the grid for every missing cell.
+fn interpolate_altitude_gaps(grid: &mut Vec2D<f64>) {
+    let (width, height) = (grid.width(), grid.height());
+    if width == 0 || height == 0 {
+        return;
+    }
+
+    let mut next_x = vec![width; height];
+    for y in 0..height {
+        for x in (0..width).rev() {
+            if !grid[(x, y)].is_nan() {
+                next_x[y] = x;
+            }
+        }
+    }
+
+    let mut left = vec![None; height];
+    for x in 0..width {
+        let mut next_y = vec![height; height];
+        for y in (0..height).rev() {
+            if !grid[(x, y)].is_nan() {
+                next_y[y] = y;
+            } else if y + 1 < height {
+                next_y[y] = next_y[y + 1];
+            }
+        }
+
+        let mut above = None;
+        for y in 0..height {
+            if grid[(x, y)].is_nan() {
+                let mut val1 = f64::NAN;
+                let mut val2 = f64::NAN;
+
+                if let (Some((i1, left_value)), i2) = (left[y], next_x[y])
+                    && i2 < width
+                {
+                    let right_value = grid[(i2, y)];
+                    val1 = ((i2 - x) as f64 * left_value + (x - i1) as f64 * right_value)
+                        / (i2 - i1) as f64;
+                }
+
+                if let (Some((j1, above_value)), j2) = (above, next_y[y])
+                    && j2 < height
+                {
+                    let below_value = grid[(x, j2)];
+                    val2 = ((j2 - y) as f64 * above_value + (y - j1) as f64 * below_value)
+                        / (j2 - j1) as f64;
+                }
+
+                if !val1.is_nan() && !val2.is_nan() {
+                    grid[(x, y)] = (val1 + val2) / 2.0;
+                } else if !val1.is_nan() {
+                    grid[(x, y)] = val1;
+                } else if !val2.is_nan() {
+                    grid[(x, y)] = val2;
+                }
+            }
+
+            let value = grid[(x, y)];
+            if !value.is_nan() {
+                left[y] = Some((x, value));
+                above = Some((y, value));
+            }
+
+            if next_x[y] == x {
+                next_x[y] = (x + 1..width)
+                    .find(|&candidate| !grid[(candidate, y)].is_nan())
+                    .unwrap_or(width);
+            }
+        }
+    }
+}
+
+/// Fill remaining gaps using a synchronous, distance-weighted neighborhood.
+///
+/// Every pass reads the grid as it existed at the start of the pass. This is
+/// important: updating cells while scanning would make the result depend on
+/// scan direction and create plateaus along rows or columns.
+fn fill_nan_values(grid: &mut Vec2D<f64>) {
+    const NEIGHBOR_OFFSETS: [(isize, isize, f64); 8] = [
+        (-1, -1, 0.7071067811865475),
+        (-1, 0, 1.0),
+        (-1, 1, 0.7071067811865475),
+        (0, -1, 1.0),
+        (0, 1, 1.0),
+        (1, -1, 0.7071067811865475),
+        (1, 0, 1.0),
+        (1, 1, 0.7071067811865475),
+    ];
+
+    let mut remaining = grid.iter().filter(|(_, _, value)| value.is_nan()).count();
+    let mut previous = grid.clone();
+    while remaining > 0 {
+        previous.clone_from(grid);
+        let mut filled = 0;
+
+        for x in 0..grid.width() {
+            for y in 0..grid.height() {
+                if !previous[(x, y)].is_nan() {
+                    continue;
+                }
+
+                let mut weighted_sum = 0.0;
+                let mut total_weight = 0.0;
+                for &(dx, dy, weight) in &NEIGHBOR_OFFSETS {
+                    let neighbor_x = x as isize + dx;
+                    let neighbor_y = y as isize + dy;
+                    if neighbor_x < 0
+                        || neighbor_y < 0
+                        || neighbor_x >= previous.width() as isize
+                        || neighbor_y >= previous.height() as isize
+                    {
+                        continue;
+                    }
+
+                    let value = previous[(neighbor_x as usize, neighbor_y as usize)];
+                    if !value.is_nan() {
+                        weighted_sum += value * weight;
+                        total_weight += weight;
+                    }
+                }
+
+                if total_weight > 0.0 {
+                    grid[(x, y)] = weighted_sum / total_weight;
+                    filled += 1;
+                }
+            }
+        }
+
+        if filled == 0 {
+            break;
+        }
+        remaining -= filled;
+    }
 }
 
 /// Map a world coordinate to a heightmap cell index.
@@ -245,7 +319,7 @@ pub fn heightmap2contours(
     output_dxf: bool,
 ) -> Result<(), Box<dyn Error>> {
     info!("Generating curves...");
-    let polylines = grid2contours(&heightmap.grid, cinterval);
+    let polylines = grid2contours(&heightmap.grid, cinterval)?;
 
     let xmin = heightmap.xoffset;
     let ymin = heightmap.yoffset;
@@ -282,13 +356,14 @@ pub fn heightmap2contours(
     let dxf = BinaryDxf::new(Bounds::new(xmin, xmax, ymin, ymax), vec![lines.into()]);
 
     // write to disk
-    let mut f = fs
-        .create(tmpfolder.join(dxffile))
-        .expect("Unable to create file");
-    dxf.to_writer(&mut f).expect("Cannot write binary dxf file");
+    let mut f = fs.create(tmpfolder.join(dxffile))?;
+    dxf.to_writer(&mut f)?;
 
     if output_dxf {
-        dxf.to_dxf(&mut fs.create(tmpfolder.join(dxffile.strip_suffix(".bin").unwrap()))?)?;
+        let dxf_name = dxffile
+            .strip_suffix(".bin")
+            .ok_or("DXF binary output name must end with .bin")?;
+        dxf.to_dxf(&mut fs.create(tmpfolder.join(dxf_name))?)?;
     }
 
     info!("Done");
@@ -301,7 +376,14 @@ pub fn heightmap2contours(
 /// grid-coordinates.
 /// For now the returned polylines are not annotated with their height.
 /// Note: this will Clone the provided `heightmap`.
-pub fn grid2contours(heightmap: &Vec2D<f64>, cinterval: f64) -> Vec<Vec<(f64, f64)>> {
+pub fn grid2contours(
+    heightmap: &Vec2D<f64>,
+    cinterval: f64,
+) -> anyhow::Result<Vec<Vec<(f64, f64)>>> {
+    anyhow::ensure!(
+        cinterval.is_finite() && cinterval > 0.0,
+        "contour interval must be a finite positive number"
+    );
     // clone the heightmap so that we can perform the correction below
     let mut avg_alt = heightmap.clone();
 
@@ -313,11 +395,11 @@ pub fn grid2contours(heightmap: &Vec2D<f64>, cinterval: f64) -> Vec<Vec<(f64, f6
     // contour interval, but in real world 2 cm is insignificant enough.
     for (_, _, ele) in avg_alt.iter_mut() {
         let temp: f64 = (*ele / cinterval + 0.5).floor() * cinterval;
-        if (*ele - temp).abs() < 0.02 {
+        if (*ele - temp).abs() < ELEVATION_SNAP_M {
             if *ele - temp < 0.0 {
-                *ele = temp - 0.02;
+                *ele = temp - ELEVATION_SNAP_M;
             } else {
-                *ele = temp + 0.02;
+                *ele = temp + ELEVATION_SNAP_M;
             }
         }
     }
@@ -337,21 +419,50 @@ pub fn grid2contours(heightmap: &Vec2D<f64>, cinterval: f64) -> Vec<Vec<(f64, f6
     let v = cinterval;
 
     // we start at the first level that is above hmin (anything below that will just have empty contours)
+    let mut levels = Vec::<f64>::new();
     let mut level: f64 = (hmin / v).ceil() * v;
+    while level < hmax {
+        levels.push(level);
+        level += v;
+    }
+
+    // Bucket the cells by the levels they can cross, so that each level only visits its own cells
+    // (in the same i, j order as a full scan would) instead of the whole grid.
+    let (width, height) = (avg_alt.width(), avg_alt.height());
+    let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); levels.len()];
+    for i in 0..width.saturating_sub(1) {
+        for j in 0..height.saturating_sub(1) {
+            let corners = [
+                avg_alt[(i, j)],
+                avg_alt[(i, j + 1)],
+                avg_alt[(i + 1, j)],
+                avg_alt[(i + 1, j + 1)],
+            ];
+            let lo = corners.iter().cloned().fold(f64::MAX, f64::min);
+            let hi = corners.iter().cloned().fold(f64::MIN, f64::max);
+            // a cell is skipped at a level when all corners are below or all above it
+            let first = levels.partition_point(|&l| l < lo);
+            let last = levels.partition_point(|&l| l <= hi);
+            for bucket in &mut buckets[first..last] {
+                bucket.push((i * height + j) as u32);
+            }
+        }
+    }
 
     let mut polylines = Vec::<Vec<(f64, f64)>>::new();
 
-    loop {
-        if level >= hmax {
-            break;
-        }
+    let mut obj = Vec::<(i64, i64, u8)>::new();
+    let mut curves: HashMap<(i64, i64, u8), (i64, i64)> = HashMap::default();
+    for (level_index, &level) in levels.iter().enumerate() {
+        // Each level is independent, but retaining the previous level's capacity
+        // avoids rebuilding these work buffers for every contour interval.
+        obj.clear();
+        curves.clear();
 
-        let mut obj = Vec::<(i64, i64, u8)>::new();
-        let mut curves: HashMap<(i64, i64, u8), (i64, i64)> = HashMap::default();
-
-        // iterate over all "corners" of the grid
-        for i in 0..(avg_alt.width() - 1) {
-            for j in 0..(avg_alt.height() - 1) {
+        // iterate over the "corners" of the grid that this level can cross
+        for &cell in &buckets[level_index] {
+            let (i, j) = (cell as usize / height, cell as usize % height);
+            {
                 let mut a = avg_alt[(i, j)];
                 let mut b = avg_alt[(i, j + 1)];
                 let mut c = avg_alt[(i + 1, j)];
@@ -365,38 +476,38 @@ pub fn grid2contours(heightmap: &Vec2D<f64>, cinterval: f64) -> Vec<Vec<(f64, f6
                 }
 
                 let temp: f64 = (a / v + 0.5).floor() * v;
-                if (a - temp).abs() < 0.05 {
+                if (a - temp).abs() < CONTOUR_CORNER_SNAP_M {
                     if a - temp < 0.0 {
-                        a = temp - 0.05;
+                        a = temp - CONTOUR_CORNER_SNAP_M;
                     } else {
-                        a = temp + 0.05;
+                        a = temp + CONTOUR_CORNER_SNAP_M;
                     }
                 }
 
                 let temp: f64 = (b / v + 0.5).floor() * v;
-                if (b - temp).abs() < 0.05 {
+                if (b - temp).abs() < CONTOUR_CORNER_SNAP_M {
                     if b - temp < 0.0 {
-                        b = temp - 0.05;
+                        b = temp - CONTOUR_CORNER_SNAP_M;
                     } else {
-                        b = temp + 0.05;
+                        b = temp + CONTOUR_CORNER_SNAP_M;
                     }
                 }
 
                 let temp: f64 = (c / v + 0.5).floor() * v;
-                if (c - temp).abs() < 0.05 {
+                if (c - temp).abs() < CONTOUR_CORNER_SNAP_M {
                     if c - temp < 0.0 {
-                        c = temp - 0.05;
+                        c = temp - CONTOUR_CORNER_SNAP_M;
                     } else {
-                        c = temp + 0.05;
+                        c = temp + CONTOUR_CORNER_SNAP_M;
                     }
                 }
 
                 let temp: f64 = (d / v + 0.5).floor() * v;
-                if (d - temp).abs() < 0.05 {
+                if (d - temp).abs() < CONTOUR_CORNER_SNAP_M {
                     if d - temp < 0.0 {
-                        d = temp - 0.05;
+                        d = temp - CONTOUR_CORNER_SNAP_M;
                     } else {
-                        d = temp + 0.05;
+                        d = temp + CONTOUR_CORNER_SNAP_M;
                     }
                 }
 
@@ -499,16 +610,13 @@ pub fn grid2contours(heightmap: &Vec2D<f64>, cinterval: f64) -> Vec<Vec<(f64, f6
         }
 
         for k in obj.iter() {
-            if curves.contains_key(k) {
+            if let Some((x, y)) = curves.remove(k) {
                 let mut polyline = Vec::<(f64, f64)>::new();
-                let (x, y, _) = *k;
-                polyline.push((x as f64 / 100.0, y as f64 / 100.0));
+                let (start_x, start_y, _) = *k;
+                polyline.push((start_x as f64 / 100.0, start_y as f64 / 100.0));
 
-                let mut res = (x, y);
-
-                let (x, y) = *curves.get(k).unwrap();
+                let mut res = (start_x, start_y);
                 polyline.push((x as f64 / 100.0, y as f64 / 100.0));
-                curves.remove(k);
 
                 let mut head = (x, y);
 
@@ -554,10 +662,9 @@ pub fn grid2contours(heightmap: &Vec2D<f64>, cinterval: f64) -> Vec<Vec<(f64, f6
                 }
             }
         }
-        level += v;
     }
 
-    polylines
+    Ok(polylines)
 }
 
 fn check_obj_in(
@@ -576,8 +683,8 @@ fn check_obj_in(
 
     if x1 != x2 || y1 != y2 {
         let key = (x1, y1, 1);
-        if !curves.contains_key(&key) {
-            curves.insert(key, (x2, y2));
+        if let std::collections::hash_map::Entry::Vacant(entry) = curves.entry(key) {
+            entry.insert((x2, y2));
             obj.push(key);
         } else {
             let key = (x1, y1, 2);
@@ -585,8 +692,8 @@ fn check_obj_in(
             obj.push(key);
         }
         let key = (x2, y2, 1);
-        if !curves.contains_key(&key) {
-            curves.insert(key, (x1, y1));
+        if let std::collections::hash_map::Entry::Vacant(entry) = curves.entry(key) {
+            entry.insert((x1, y1));
             obj.push(key);
         } else {
             let key = (x2, y2, 2);
@@ -599,6 +706,69 @@ fn check_obj_in(
 #[cfg(test)]
 mod tests {
     use crate::contours;
+    use crate::vec2d::Vec2D;
+
+    fn reference_interpolate_altitude_gaps(grid: &mut Vec2D<f64>) {
+        let (width, height) = (grid.width(), grid.height());
+        for x in 0..width {
+            for y in 0..height {
+                if !grid[(x, y)].is_nan() {
+                    continue;
+                }
+
+                let (mut i1, mut i2, mut j1, mut j2) = (x, x, y, y);
+                while i1 > 0 && grid[(i1, y)].is_nan() {
+                    i1 -= 1;
+                }
+                while i2 < width - 1 && grid[(i2, y)].is_nan() {
+                    i2 += 1;
+                }
+                while j1 > 0 && grid[(x, j1)].is_nan() {
+                    j1 -= 1;
+                }
+                while j2 < height - 1 && grid[(x, j2)].is_nan() {
+                    j2 += 1;
+                }
+
+                let mut val1 = f64::NAN;
+                let mut val2 = f64::NAN;
+                if !grid[(i1, y)].is_nan() && !grid[(i2, y)].is_nan() {
+                    val1 = ((i2 - x) as f64 * grid[(i1, y)] + (x - i1) as f64 * grid[(i2, y)])
+                        / (i2 - i1) as f64;
+                }
+                if !grid[(x, j1)].is_nan() && !grid[(x, j2)].is_nan() {
+                    val2 = ((j2 - y) as f64 * grid[(x, j1)] + (y - j1) as f64 * grid[(x, j2)])
+                        / (j2 - j1) as f64;
+                }
+
+                if !val1.is_nan() && !val2.is_nan() {
+                    grid[(x, y)] = (val1 + val2) / 2.0;
+                } else if !val1.is_nan() {
+                    grid[(x, y)] = val1;
+                } else if !val2.is_nan() {
+                    grid[(x, y)] = val2;
+                }
+            }
+        }
+    }
+
+    fn assert_interpolation_matches_reference(mut grid: Vec2D<f64>) {
+        let mut expected = grid.clone();
+        reference_interpolate_altitude_gaps(&mut expected);
+        super::interpolate_altitude_gaps(&mut grid);
+
+        for x in 0..grid.width() {
+            for y in 0..grid.height() {
+                let actual = grid[(x, y)];
+                let expected = expected[(x, y)];
+                if expected.is_nan() {
+                    assert!(actual.is_nan(), "cell ({x}, {y}): {actual} != NaN");
+                } else {
+                    assert_eq!(actual.to_bits(), expected.to_bits(), "cell ({x}, {y})");
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_heightmap_grid_index_clamps_edge() {
@@ -614,9 +784,40 @@ mod tests {
     }
 
     #[test]
+    fn linear_gap_interpolation_matches_the_scan_reference() {
+        for mask in 0u16..(1 << 9) {
+            let mut grid = Vec2D::new(3, 3, f64::NAN);
+            for x in 0..3 {
+                for y in 0..3 {
+                    let bit = x * 3 + y;
+                    if mask & (1 << bit) != 0 {
+                        grid[(x, y)] = (bit as f64 * 3.25) - 7.0;
+                    }
+                }
+            }
+            assert_interpolation_matches_reference(grid);
+        }
+
+        for &(width, height) in &[(1, 1), (1, 7), (7, 1), (5, 4)] {
+            for seed in 0..64usize {
+                let mut grid = Vec2D::new(width, height, f64::NAN);
+                for x in 0..width {
+                    for y in 0..height {
+                        let cell = x * height + y;
+                        if (cell * 37 + seed * 11) % 7 < 3 {
+                            grid[(x, y)] = (cell as f64 * 1.75) - seed as f64;
+                        }
+                    }
+                }
+                assert_interpolation_matches_reference(grid);
+            }
+        }
+    }
+
+    #[test]
     fn test_grid2contours_empty() {
         let grid = crate::vec2d::Vec2D::new(5, 5, 0.0);
-        let contours = contours::grid2contours(&grid, 1.0);
+        let contours = contours::grid2contours(&grid, 1.0).unwrap();
         assert!(
             contours.is_empty(),
             "Expected no contours for a uniform grid"
@@ -624,10 +825,18 @@ mod tests {
     }
 
     #[test]
+    fn grid2contours_rejects_invalid_intervals() {
+        let grid = crate::vec2d::Vec2D::new(2, 2, 0.0);
+        for interval in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(contours::grid2contours(&grid, interval).is_err());
+        }
+    }
+
+    #[test]
     fn test_grid2contours_single_contour() {
         let mut grid = crate::vec2d::Vec2D::new(5, 5, 0.0);
         grid[(2, 2)] = 1.1;
-        let contours = contours::grid2contours(&grid, 1.0);
+        let contours = contours::grid2contours(&grid, 1.0).unwrap();
         println!("Contours: {contours:?}");
         assert_eq!(
             contours.len(),
@@ -641,7 +850,7 @@ mod tests {
     fn test_grid2contours_single_contour2() {
         let mut grid = crate::vec2d::Vec2D::new(5, 5, 2.0);
         grid[(2, 2)] = 1.1;
-        let contours = contours::grid2contours(&grid, 1.0);
+        let contours = contours::grid2contours(&grid, 1.0).unwrap();
         println!("Contours: {contours:?}");
         assert_eq!(
             contours.len(),

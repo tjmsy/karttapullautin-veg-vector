@@ -5,7 +5,9 @@ use tiny_skia::{PathBuilder, Transform};
 use crate::io::fs::FileSystem;
 
 pub struct Canvas<'a> {
-    pixmap: tiny_skia::Pixmap,
+    pixmap: Option<tiny_skia::Pixmap>,
+    width: u32,
+    height: u32,
     ppaint: tiny_skia::Paint<'a>,
     stroke: tiny_skia::Stroke,
 }
@@ -17,6 +19,12 @@ pub struct Color {
     pub b: u8,
 }
 
+impl From<image::Rgba<u8>> for Color {
+    fn from(c: image::Rgba<u8>) -> Self {
+        Self::new(c[0], c[1], c[2])
+    }
+}
+
 impl Color {
     pub fn new(r: u8, g: u8, b: u8) -> Self {
         Self { r, g, b }
@@ -25,10 +33,19 @@ impl Color {
 
 impl Canvas<'_> {
     pub fn new(width: u32, height: u32) -> Self {
-        Self::from_pixmap(tiny_skia::Pixmap::new(width, height).unwrap())
+        // Most shapefile layers are unused for a given map. Defer their large
+        // backing allocation until the first draw or save operation.
+        Self::with_dimensions(width, height)
     }
 
     fn from_pixmap(pixmap: tiny_skia::Pixmap) -> Self {
+        let (width, height) = (pixmap.width(), pixmap.height());
+        let mut canvas = Self::with_dimensions(width, height);
+        canvas.pixmap = Some(pixmap);
+        canvas
+    }
+
+    fn with_dimensions(width: u32, height: u32) -> Self {
         let mut ppaint = tiny_skia::Paint::default();
         ppaint.set_color(tiny_skia::Color::BLACK);
         ppaint.anti_alias = false;
@@ -39,10 +56,18 @@ impl Canvas<'_> {
         };
 
         Canvas {
-            pixmap,
+            pixmap: None,
+            width,
+            height,
             ppaint,
             stroke,
         }
+    }
+
+    fn pixmap_mut(&mut self) -> &mut tiny_skia::Pixmap {
+        let (width, height) = (self.width, self.height);
+        self.pixmap
+            .get_or_insert_with(|| tiny_skia::Pixmap::new(width, height).unwrap())
     }
 
     #[inline]
@@ -85,15 +110,19 @@ impl Canvas<'_> {
 
     #[inline]
     pub fn draw_polyline(&mut self, pts: &[(f32, f32)]) {
+        let Some(&(first_x, first_y)) = pts.first() else {
+            return;
+        };
         let mut pb = PathBuilder::new();
 
-        pb.move_to(pts[0].0, pts[0].1);
+        pb.move_to(first_x, first_y);
         for pt in pts.iter() {
             pb.line_to(pt.0, pt.1);
         }
         let path = pb.finish().unwrap();
 
-        self.pixmap.stroke_path(
+        self.pixmap_mut();
+        self.pixmap.as_mut().unwrap().stroke_path(
             &path,
             &self.ppaint,
             &self.stroke,
@@ -104,14 +133,18 @@ impl Canvas<'_> {
 
     #[inline]
     pub fn draw_closed_polyline(&mut self, pts: &[(f32, f32)]) {
+        let Some(&(first_x, first_y)) = pts.first() else {
+            return;
+        };
         let mut pb = PathBuilder::new();
-        pb.move_to(pts[0].0, pts[0].1);
+        pb.move_to(first_x, first_y);
         for pt in pts.iter() {
             pb.line_to(pt.0, pt.1);
         }
         let path = pb.finish().unwrap();
 
-        self.pixmap.stroke_path(
+        self.pixmap_mut();
+        self.pixmap.as_mut().unwrap().stroke_path(
             &path,
             &self.ppaint,
             &self.stroke,
@@ -124,16 +157,22 @@ impl Canvas<'_> {
     pub fn draw_filled_polygon(&mut self, apts: &[Vec<(f32, f32)>]) {
         let mut pb = PathBuilder::new();
         for pts in apts {
-            pb.move_to(pts[0].0, pts[0].1);
+            let Some(&(first_x, first_y)) = pts.first() else {
+                continue;
+            };
+            pb.move_to(first_x, first_y);
             for pt in pts.iter() {
                 pb.line_to(pt.0, pt.1);
             }
         }
-        let path = pb.finish().unwrap();
+        let Some(path) = pb.finish() else {
+            return;
+        };
 
         self.stroke.width = 1.0;
 
-        self.pixmap.fill_path(
+        self.pixmap_mut();
+        self.pixmap.as_mut().unwrap().fill_path(
             &path,
             &self.ppaint,
             tiny_skia::FillRule::Winding,
@@ -141,7 +180,8 @@ impl Canvas<'_> {
             None,
         );
 
-        self.pixmap.stroke_path(
+        self.pixmap_mut();
+        self.pixmap.as_mut().unwrap().stroke_path(
             &path,
             &self.ppaint,
             &self.stroke,
@@ -151,8 +191,12 @@ impl Canvas<'_> {
     }
 
     #[inline]
-    pub fn save_as(&self, fs: &impl FileSystem, filename: &std::path::Path) -> anyhow::Result<()> {
-        let data = self.pixmap.encode_png()?;
+    pub fn save_as(
+        &mut self,
+        fs: &impl FileSystem,
+        filename: &std::path::Path,
+    ) -> anyhow::Result<()> {
+        let data = self.pixmap_mut().encode_png()?;
 
         let mut file = fs.create(filename)?;
         file.write_all(&data)?;
@@ -171,10 +215,14 @@ impl Canvas<'_> {
 
     #[inline]
     pub fn overlay(&mut self, other_canvas: &mut Canvas, x: f32, y: f32) {
-        self.pixmap.draw_pixmap(
+        let Some(source) = other_canvas.pixmap.as_ref() else {
+            return;
+        };
+        self.pixmap_mut();
+        self.pixmap.as_mut().unwrap().draw_pixmap(
             x as i32,
             y as i32,
-            other_canvas.pixmap.as_ref(),
+            source.as_ref(),
             &tiny_skia::PixmapPaint::default(),
             tiny_skia::Transform::identity(),
             None,

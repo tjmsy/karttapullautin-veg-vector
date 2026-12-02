@@ -1,5 +1,4 @@
 use super::FileSystem;
-use anyhow::Context;
 use rustc_hash::FxHashMap as HashMap;
 
 use core::str;
@@ -51,6 +50,7 @@ impl MemoryFileSystem {
         let mut reader = self.open(from_internal)?;
         let mut writer = io::BufWriter::new(std::fs::File::create(to_external)?);
         std::io::copy(&mut reader, &mut writer)?;
+        writer.flush()?;
         Ok(())
     }
 }
@@ -142,6 +142,12 @@ struct Directory {
 fn file_parent(path: &Path) -> Result<&Path, io::Error> {
     path.parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "parent directory not found"))
+}
+
+fn file_name(path: &Path) -> Result<String, io::Error> {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))
 }
 
 #[derive(Debug)]
@@ -263,7 +269,9 @@ impl FileSystem for MemoryFileSystem {
         };
 
         // get file / directory name
-        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let Ok(name) = file_name(path) else {
+            return false;
+        };
 
         // check if it exists as a directory or file
         dir.subdirs.contains_key(&name) || dir.files.contains_key(&name)
@@ -282,7 +290,7 @@ impl FileSystem for MemoryFileSystem {
         let dir = root.get_directory(parent)?;
 
         // get file name
-        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let name = file_name(path)?;
 
         // get the file entry
         let file = match dir.files.get(&name) {
@@ -305,7 +313,7 @@ impl FileSystem for MemoryFileSystem {
         let dir = root.get_directory_mut(parent)?;
 
         // get file name
-        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let name = file_name(path)?;
 
         // open or create new file
         let file = dir.files.entry(name).or_insert(FileEntry::new());
@@ -329,7 +337,7 @@ impl FileSystem for MemoryFileSystem {
         let dir = root.get_directory(parent)?;
 
         // get file name
-        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let name = file_name(path)?;
 
         // get the file entry
         let file = match dir.files.get(&name) {
@@ -358,7 +366,7 @@ impl FileSystem for MemoryFileSystem {
         let dir = root.get_directory_mut(parent)?;
 
         // get file name
-        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let name = file_name(path)?;
 
         // remove the file
         dir.files
@@ -378,7 +386,7 @@ impl FileSystem for MemoryFileSystem {
         let dir = root.get_directory_mut(parent)?;
 
         // get the dir name
-        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let name = file_name(path)?;
 
         dir.subdirs
             .remove(&name)
@@ -397,7 +405,7 @@ impl FileSystem for MemoryFileSystem {
         let dir = root.get_directory(parent)?;
 
         // get file name
-        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let name = file_name(path)?;
 
         // get the file entry
         let file = match dir.files.get(&name) {
@@ -421,7 +429,7 @@ impl FileSystem for MemoryFileSystem {
         let from_dir = root.get_directory(from_parent)?;
 
         // get the from file entry and clone the data
-        let from_name = from.file_name().unwrap().to_string_lossy().to_string();
+        let from_name = file_name(from)?;
         let from_file = match from_dir.files.get(&from_name) {
             Some(file) => file,
             None => return Err(io::Error::new(io::ErrorKind::NotFound, "file not found")),
@@ -436,7 +444,7 @@ impl FileSystem for MemoryFileSystem {
         let to_dir = root.get_directory_mut(to_parent)?;
 
         // get file names
-        let to_name = to.file_name().unwrap().to_string_lossy().to_string();
+        let to_name = file_name(to)?;
         let to_file = to_dir.files.entry(to_name).or_insert(FileEntry::new());
         // copy the data
         let mut to_data = to_file.data.write().expect("file data lock poisoned");
@@ -451,11 +459,13 @@ impl FileSystem for MemoryFileSystem {
         Ok(())
     }
 
+    #[cfg(feature = "shapefile")]
     fn extract_zip(
         &self,
         archive: impl AsRef<Path>,
         target: impl AsRef<Path>,
     ) -> anyhow::Result<()> {
+        use anyhow::Context;
         let file = self.open(&archive).context("opening zip file")?;
         let mut zip_archive = zip::ZipArchive::new(file).context("reading zip archive")?;
         log::info!(
@@ -587,6 +597,24 @@ mod test {
         // test error cases
         assert!(file_parent(Path::new("/")).is_err());
         assert!(file_parent(Path::new("")).is_err());
+    }
+
+    #[test]
+    fn paths_without_file_names_return_errors_instead_of_panicking() {
+        let fs = MemoryFileSystem::new();
+        assert!(!fs.exists("."));
+        assert!(matches!(
+            fs.create("."),
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            fs.open("."),
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput
+        ));
+        assert_eq!(
+            fs.file_size(".").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 
     #[test]

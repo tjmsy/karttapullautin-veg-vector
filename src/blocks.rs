@@ -1,9 +1,9 @@
-use image::{DynamicImage, Rgb, RgbImage, Rgba, RgbaImage};
+use crate::palette::{BLACK_RGB, TRANSPARENT_BLACK_RGBA, WHITE_RGB, WHITE_RGBA};
+use image::{DynamicImage, RgbImage, RgbaImage};
 use imageproc::drawing::draw_filled_rect_mut;
 use imageproc::filter::median_filter;
 use imageproc::rect::Rect;
 use log::info;
-use rustc_hash::FxHashMap as HashMap;
 use std::{error::Error, path::Path};
 
 use crate::io::{bytes::FromToBytes, fs::FileSystem, heightmap::HeightMap, xyz::XyzInternalReader};
@@ -21,21 +21,15 @@ pub fn blocks(fs: &impl FileSystem, tmpfolder: &Path) -> Result<(), Box<dyn Erro
     let xmax = hmap.grid.width() - 1;
     let ymax = hmap.grid.height() - 1;
 
-    // Temporarily convert to HashMap for not having to go through all the logic below.
-    let mut xyz: HashMap<(u64, u64), f64> = HashMap::default();
-    for (x, y, h) in hmap.grid.iter() {
-        xyz.insert((x as u64, y as u64), h);
-    }
+    let mut img = RgbImage::from_pixel(xmax as u32 * 2, ymax as u32 * 2, WHITE_RGB);
+    let mut img2 = RgbaImage::from_pixel(xmax as u32 * 2, ymax as u32 * 2, TRANSPARENT_BLACK_RGBA);
 
-    let mut img = RgbImage::from_pixel(xmax as u32 * 2, ymax as u32 * 2, Rgb([255, 255, 255]));
-    let mut img2 = RgbaImage::from_pixel(xmax as u32 * 2, ymax as u32 * 2, Rgba([0, 0, 0, 0]));
-
-    let black = Rgb([0, 0, 0]);
-    let white = Rgba([255, 255, 255, 255]);
+    let black = BLACK_RGB;
+    let white = WHITE_RGBA;
 
     let xyz_file_in = tmpfolder.join("xyztemp.xyz.bin");
-    let mut reader = XyzInternalReader::new(fs.open(&xyz_file_in)?).unwrap();
-    while let Some(chunk) = reader.next_chunk().unwrap() {
+    let mut reader = XyzInternalReader::new(fs.open(&xyz_file_in)?)?;
+    while let Some(chunk) = reader.next_chunk()? {
         for r in chunk {
             let (x, y, h) = (r.x, r.y, r.z as f64);
             let r3 = r.classification;
@@ -44,12 +38,13 @@ pub fn blocks(fs: &impl FileSystem, tmpfolder: &Path) -> Result<(), Box<dyn Erro
 
             let xx = ((x - xstartxyz) / size).floor() as u64;
             let yy = ((y - ystartxyz) / size).floor() as u64;
-            if r3 != 2
-                && r3 != 9
-                && r4 == 1
-                && r5 == 1
-                && h - *xyz.get(&(xx, yy)).unwrap_or(&0.0) > 2.0
-            {
+            let ground = match (usize::try_from(xx), usize::try_from(yy)) {
+                (Ok(xx), Ok(yy)) if xx < hmap.grid.width() && yy < hmap.grid.height() => {
+                    hmap.grid[(xx, yy)]
+                }
+                _ => 0.0,
+            };
+            if r3 != 2 && r3 != 9 && r4 == 1 && r5 == 1 && h - ground > 2.0 {
                 draw_filled_rect_mut(
                     &mut img,
                     Rect::at(
@@ -74,12 +69,9 @@ pub fn blocks(fs: &impl FileSystem, tmpfolder: &Path) -> Result<(), Box<dyn Erro
     }
 
     img2.write_to(
-        &mut fs
-            .create(tmpfolder.join("blocks2.png"))
-            .expect("error saving png"),
+        &mut fs.create(tmpfolder.join("blocks2.png"))?,
         image::ImageFormat::Png,
-    )
-    .expect("error saving png");
+    )?;
 
     let mut img = DynamicImage::ImageRgb8(img);
 
@@ -89,12 +81,9 @@ pub fn blocks(fs: &impl FileSystem, tmpfolder: &Path) -> Result<(), Box<dyn Erro
     img = image::DynamicImage::ImageRgb8(median_filter(&img.to_rgb8(), filter_size, filter_size));
 
     img.write_to(
-        &mut fs
-            .create(tmpfolder.join("blocks.png"))
-            .expect("error saving png"),
+        &mut fs.create(tmpfolder.join("blocks.png"))?,
         image::ImageFormat::Png,
-    )
-    .expect("error saving png");
+    )?;
     info!("Done");
     Ok(())
 }

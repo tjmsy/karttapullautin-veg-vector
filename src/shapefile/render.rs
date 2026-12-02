@@ -9,13 +9,20 @@ use log::{debug, info};
 
 use crate::{
     config::Config,
+    constants::{ISOM_MARSH, PX_PER_M, ROAD_BRIDGE_WIDTH_PX, ROAD_EDGE_WIDTH_PX, ROAD_WIDTH_PX},
     io::fs::FileSystem,
+    palette::{
+        BLACK_RGBA, BLUE_RGBA, SHAPEFILE_BROWN_RGBA, SHAPEFILE_MARSH_RGBA, SHAPEFILE_OLIVE_RGBA,
+        SHAPEFILE_YELLOW_RGBA, WHITE_RGBA,
+    },
     shapefile::{
         canvas::{Canvas, Color},
         mapping::{Mapping, Operator},
+        read_shapefile,
     },
 };
-use shapefile::dbase::{FieldValue, Record};
+use anyhow::Context as _;
+use shapefile::dbase::FieldValue;
 use shapefile::{Polygon, Polyline, Shape, ShapeType};
 
 #[derive(PartialEq, Eq)]
@@ -44,12 +51,12 @@ pub fn render(
 ) -> Result<(), Box<dyn Error>> {
     let low_file = tmpfolder.join("low.png");
     if fs.exists(&low_file) {
-        fs.remove_file(low_file).unwrap();
+        fs.remove_file(low_file)?;
     }
 
     let high_file = tmpfolder.join("high.png");
     if fs.exists(&high_file) {
-        fs.remove_file(high_file).unwrap();
+        fs.remove_file(high_file)?;
     }
 
     let scalefactor = config.scalefactor;
@@ -59,9 +66,7 @@ pub fn render(
 
     let mut vectorconf_mappings: Vec<Mapping> = vec![];
     if !vectorconf.is_empty() {
-        let vectorconf_lines = fs
-            .read_to_string(vectorconf)
-            .expect("Can not read input file");
+        let vectorconf_lines = fs.read_to_string(vectorconf)?;
 
         // parse all the lines in the vectorconf file into a list of mappings
         vectorconf_mappings = vectorconf_lines
@@ -76,27 +81,17 @@ pub fn render(
         return Ok(());
     }
 
-    let data = fs.read_to_string(input).expect("Can not read input file");
-    let d: Vec<&str> = data.split('\n').collect();
-
-    let x0 = d[4].trim().parse::<f64>().unwrap();
-    let y0 = d[5].trim().parse::<f64>().unwrap();
-    // let resvege = d[0].trim().parse::<f64>().unwrap();
-
-    let mut img_reader = image::ImageReader::new(
-        fs.open(tmpfolder.join("vegetation.png"))
-            .expect("Opening vegetation image failed"),
-    );
+    let [_, _, _, _, x0, y0] = crate::process::read_world_file(fs, &input)?;
+    let mut img_reader = image::ImageReader::new(fs.open(tmpfolder.join("vegetation.png"))?);
     img_reader.set_format(image::ImageFormat::Png);
     img_reader.no_limits();
-    let img = img_reader.decode().unwrap();
-    let w = img.width() as f64;
-    let h = img.height() as f64;
+    let (width, height) = img_reader.into_dimensions()?;
+    let w = width as f64;
+    let h = height as f64;
 
-    let outw = w * 600.0 / 254.0 / scalefactor;
-    let outh = h * 600.0 / 254.0 / scalefactor;
+    let outw = w * PX_PER_M / scalefactor;
+    let outh = h * PX_PER_M / scalefactor;
 
-    // TODO: only allocate the canvas that are actually used... in a lazy way
     let (width, height) = (outw as u32, outh as u32);
     let mut imgbrown = Canvas::new(width, height);
     let mut imgbrowntop = Canvas::new(width, height);
@@ -111,19 +106,19 @@ pub fn render(
     let mut imgtempblacktop = Canvas::new(width, height);
     let mut imgblue2 = Canvas::new(width, height);
 
-    let white = Color::new(255, 255, 255);
-    let black = Color::new(0, 0, 0);
-    let brown = Color::new(255, 150, 80);
+    let white = Color::from(WHITE_RGBA);
+    let black = Color::from(BLACK_RGBA);
+    let brown = Color::from(SHAPEFILE_BROWN_RGBA);
 
     let buildingcolor = Color::new(
         config.buildingcolor.0,
         config.buildingcolor.1,
         config.buildingcolor.2,
     );
-    let yellow = Color::new(255, 184, 83);
-    let blue = Color::new(29, 190, 255);
-    let marsh = Color::new(0, 10, 220);
-    let olive = Color::new(194, 176, 33);
+    let yellow = Color::from(SHAPEFILE_YELLOW_RGBA);
+    let blue = Color::from(BLUE_RGBA);
+    let marsh = Color::from(SHAPEFILE_MARSH_RGBA);
+    let olive = Color::from(SHAPEFILE_OLIVE_RGBA);
 
     let shapetmpfolder = if batch {
         PathBuf::from("temp_shapefiles".to_string())
@@ -133,7 +128,7 @@ pub fn render(
 
     let mut shp_files: Vec<PathBuf> = Vec::new();
 
-    for path in fs.list(&shapetmpfolder).unwrap() {
+    for path in fs.list(&shapetmpfolder)? {
         if let Some(extension) = path.extension()
             && extension == "shp"
         {
@@ -145,16 +140,18 @@ pub fn render(
     let mut total_elapsed = Duration::ZERO;
 
     for shp_file in shp_files.iter() {
-        let file = shp_file.as_path().file_name().unwrap().to_str().unwrap();
-        let mut file = shapetmpfolder.join(file);
+        let file_name = shp_file
+            .file_name()
+            .context("shapefile path has no filename")?;
+        let mut file = shapetmpfolder.join(file_name);
 
         // drawshape comes here
-        let mut reader = fs.read_shapefile(file.clone())?;
+        let mut reader = read_shapefile(fs, file.clone())?;
         let bbox = reader.header().bbox;
-        let minx = (600.0 / 254.0 / scalefactor * (bbox.min.x - x0)).floor();
-        let maxy = (600.0 / 254.0 / scalefactor * (y0 - bbox.min.y)).floor();
-        let maxx = (600.0 / 254.0 / scalefactor * (bbox.max.x - x0)).floor();
-        let miny = (600.0 / 254.0 / scalefactor * (y0 - bbox.max.y)).floor();
+        let minx = (PX_PER_M / scalefactor * (bbox.min.x - x0)).floor();
+        let maxy = (PX_PER_M / scalefactor * (y0 - bbox.min.y)).floor();
+        let maxx = (PX_PER_M / scalefactor * (bbox.max.x - x0)).floor();
+        let miny = (PX_PER_M / scalefactor * (y0 - bbox.max.y)).floor();
         log::debug!("Bounding box: {bbox:?}");
         if minx > outw || maxx < 0.0 || miny > outh || maxy < 0.0 {
             info!("Skipping shapefile {}, out of bounds.", file.display());
@@ -162,10 +159,9 @@ pub fn render(
         }
 
         info!("Processing shapefile: {}", file.display());
-        let start = std::time::Instant::now();
+        let start = web_time::Instant::now();
         for shape_record in reader.iter_shapes_and_records() {
-            let (shape, record) = shape_record
-                .unwrap_or_else(|_err: shapefile::Error| (Shape::NullShape, Record::default()));
+            let (shape, record) = shape_record?;
 
             let bbox = match shape {
                 Shape::Polygon(ref p) => p.bbox(),
@@ -173,10 +169,10 @@ pub fn render(
                 _ => continue, // we don't care about other types
             };
 
-            let minx = (600.0 / 254.0 / scalefactor * (bbox.min.x - x0)).floor();
-            let maxy = (600.0 / 254.0 / scalefactor * (y0 - bbox.min.y)).floor();
-            let maxx = (600.0 / 254.0 / scalefactor * (bbox.max.x - x0)).floor();
-            let miny = (600.0 / 254.0 / scalefactor * (y0 - bbox.max.y)).floor();
+            let minx = (PX_PER_M / scalefactor * (bbox.min.x - x0)).floor();
+            let maxy = (PX_PER_M / scalefactor * (y0 - bbox.min.y)).floor();
+            let maxx = (PX_PER_M / scalefactor * (bbox.max.x - x0)).floor();
+            let miny = (PX_PER_M / scalefactor * (y0 - bbox.max.y)).floor();
             if minx > outw || maxx < 0.0 || miny > outh || maxy < 0.0 {
                 continue;
             }
@@ -235,17 +231,17 @@ pub fn render(
                 if ["12111", "12112", "12121", "12122", "12131", "12132"].contains(&luokka.as_str())
                     && versuh != -11.0
                 {
-                    imgbrown.set_line_width(20.0);
-                    imgbrowntop.set_line_width(20.0);
-                    thickness = 20.0;
+                    imgbrown.set_line_width(ROAD_WIDTH_PX);
+                    imgbrowntop.set_line_width(ROAD_WIDTH_PX);
+                    thickness = ROAD_WIDTH_PX;
                     color = Some((brown, Image::Brown));
-                    roadedge = 26.0;
-                    imgblack.set_line_width(26.0);
+                    roadedge = ROAD_EDGE_WIDTH_PX;
+                    imgblack.set_line_width(ROAD_EDGE_WIDTH_PX);
                     if versuh > 0.0 {
                         edgeimage = EdgeImage::BlackTop;
-                        imgbrown.set_line_width(14.0);
-                        imgbrowntop.set_line_width(14.0);
-                        thickness = 14.0;
+                        imgbrown.set_line_width(ROAD_BRIDGE_WIDTH_PX);
+                        imgbrowntop.set_line_width(ROAD_BRIDGE_WIDTH_PX);
+                        thickness = ROAD_BRIDGE_WIDTH_PX;
                     }
                 }
 
@@ -384,18 +380,19 @@ pub fn render(
                     // check if the record matches the conditions
                     let mut is_ok = true;
                     for keyval in &mapping.conditions {
-                        let mut r = String::from("");
-                        if let Some(FieldValue::Character(Some(record_str))) =
-                            record.get(&keyval.key)
-                        {
-                            r = record_str.trim().to_string();
-                        }
+                        let value = match record.get(&keyval.key) {
+                            Some(FieldValue::Character(Some(record_str))) => record_str.trim(),
+                            _ => "",
+                        };
                         if keyval.operator == Operator::Equal {
-                            if r != keyval.value {
+                            if value != keyval.value {
                                 is_ok = false;
                             }
-                        } else if r == keyval.value {
+                        } else if value == keyval.value {
                             is_ok = false;
+                        }
+                        if !is_ok {
+                            break;
                         }
                     }
 
@@ -406,7 +403,7 @@ pub fn render(
 
                     let isom = &mapping.isom;
 
-                    if isom == "306" {
+                    if isom == ISOM_MARSH {
                         imgblue.set_line_width(5.0);
                         thickness = 4.0;
                         color = Some((marsh, Image::Blue));
@@ -442,23 +439,23 @@ pub fn render(
 
                     // road
                     if isom == "503" {
-                        imgbrown.set_line_width(20.0);
-                        imgbrowntop.set_line_width(20.0);
+                        imgbrown.set_line_width(ROAD_WIDTH_PX);
+                        imgbrowntop.set_line_width(ROAD_WIDTH_PX);
                         color = Some((brown, Image::Brown));
-                        roadedge = 26.0;
-                        thickness = 20.0;
-                        imgblack.set_line_width(26.0);
+                        roadedge = ROAD_EDGE_WIDTH_PX;
+                        thickness = ROAD_WIDTH_PX;
+                        imgblack.set_line_width(ROAD_EDGE_WIDTH_PX);
                     }
 
                     // road, bridges
                     if isom == "503T" {
                         edgeimage = EdgeImage::BlackTop;
-                        imgbrown.set_line_width(14.0);
-                        imgbrowntop.set_line_width(14.0);
+                        imgbrown.set_line_width(ROAD_BRIDGE_WIDTH_PX);
+                        imgbrowntop.set_line_width(ROAD_BRIDGE_WIDTH_PX);
                         color = Some((brown, Image::Brown));
-                        roadedge = 26.0;
-                        thickness = 14.0;
-                        imgblack.set_line_width(26.0);
+                        roadedge = ROAD_EDGE_WIDTH_PX;
+                        thickness = ROAD_BRIDGE_WIDTH_PX;
+                        imgblack.set_line_width(ROAD_EDGE_WIDTH_PX);
                     }
 
                     // railroads
@@ -563,15 +560,15 @@ pub fn render(
             if let Some((color, image)) = color {
                 let shapetype = shape.shapetype();
                 if !area && shapetype == ShapeType::Polyline {
-                    let polyline = Polyline::try_from(shape).unwrap();
+                    let polyline = Polyline::try_from(shape)?;
                     let mut poly: Vec<(f32, f32)> = vec![];
                     for points in polyline.parts().iter() {
                         for point in points.iter() {
                             let x = point.x;
                             let y = point.y;
                             poly.push((
-                                (600.0 / 254.0 / scalefactor * (x - x0)).floor() as f32,
-                                (600.0 / 254.0 / scalefactor * (y0 - y)).floor() as f32,
+                                (PX_PER_M / scalefactor * (x - x0)).floor() as f32,
+                                (PX_PER_M / scalefactor * (y0 - y)).floor() as f32,
                             ));
                         }
                     }
@@ -647,29 +644,24 @@ pub fn render(
                         }
                     }
                 } else if area && shapetype == ShapeType::Polygon {
-                    let polygon = Polygon::try_from(shape).unwrap();
+                    let polygon = Polygon::try_from(shape)?;
                     let mut polys: Vec<Vec<(f32, f32)>> = vec![];
                     for ring in polygon.rings().iter() {
                         let mut poly: Vec<(f32, f32)> = vec![];
-                        let mut polyborder: Vec<(f32, f32)> = vec![];
                         for point in ring.points().iter() {
                             let x = point.x;
                             let y = point.y;
                             poly.push((
-                                (600.0 / 254.0 / scalefactor * (x - x0)).floor() as f32,
-                                (600.0 / 254.0 / scalefactor * (y0 - y)).floor() as f32,
-                            ));
-                            polyborder.push((
-                                (600.0 / 254.0 / scalefactor * (x - x0)).floor() as f32,
-                                (600.0 / 254.0 / scalefactor * (y0 - y)).floor() as f32,
+                                (PX_PER_M / scalefactor * (x - x0)).floor() as f32,
+                                (PX_PER_M / scalefactor * (y0 - y)).floor() as f32,
                             ));
                         }
-                        polys.push(poly);
-                        if border > 0.0 {
+                        if border > 0.0 && !poly.is_empty() {
                             imgblack.set_color(black);
                             imgblack.set_line_width(border);
-                            imgblack.draw_closed_polyline(&polyborder);
+                            imgblack.draw_closed_polyline(&poly);
                         }
+                        polys.push(poly);
                     }
 
                     let image_canvas = match image {
@@ -697,12 +689,12 @@ pub fn render(
 
         // remove the shapefile and all associated files
         if !batch {
-            fs.remove_file(&file).unwrap();
+            fs.remove_file(&file)?;
             for ext in ["dbf", "sbx", "prj", "shx", "sbn", "cpg", "qmd"].iter() {
                 file.set_extension(ext);
                 if fs.exists(&file) {
                     println!("Removing file: {file:?}");
-                    fs.remove_file(&file).unwrap();
+                    fs.remove_file(&file)?;
                 }
             }
         }
@@ -715,9 +707,9 @@ pub fn render(
 
     let mut i = 0.0_f32;
     imgmarsh.set_transparent_color();
-    while i < ((h * 600.0 / 254.0 / scalefactor + 500.0) as f32) {
+    while i < ((h * PX_PER_M / scalefactor + 500.0) as f32) {
         i += 14.0;
-        let wd = (w * 600.0 / 254.0 / scalefactor + 2.0) as f32;
+        let wd = (w * PX_PER_M / scalefactor + 2.0) as f32;
         imgmarsh.draw_filled_polygon(&[vec![
             (-1.0, i),
             (wd, i),
@@ -740,20 +732,16 @@ pub fn render(
 
     let low_file = tmpfolder.join("low.png");
     if fs.exists(&low_file) {
-        let mut low = Canvas::load_from(fs, &low_file).expect("could not load low.png");
+        let mut low = Canvas::load_from(fs, &low_file)?;
         imgolive.overlay(&mut low, 0.0, 0.0);
     }
 
     let high_file = tmpfolder.join("high.png");
     if fs.exists(&high_file) {
-        let mut high = Canvas::load_from(fs, &high_file).expect("could not load high.png");
+        let mut high = Canvas::load_from(fs, &high_file)?;
         imgblue.overlay(&mut high, 0.0, 0.0);
     }
-    imgblue
-        .save_as(fs, &high_file)
-        .expect("could not save high.png");
-    imgolive
-        .save_as(fs, &low_file)
-        .expect("could not save low.png");
+    imgblue.save_as(fs, &high_file)?;
+    imgolive.save_as(fs, &low_file)?;
     Ok(())
 }

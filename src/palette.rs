@@ -1,6 +1,45 @@
-use image::{Luma, Rgba};
+use image::{Luma, Rgb, Rgba};
 
 use crate::config::Config;
+
+/// Number of entries in the indexed PNG palette.
+const PALETTE_SIZE: usize = 256;
+
+/// Maximum number of green shades; this many palette entries are reserved for them.
+const MAX_GREEN_SHADES: usize = 64;
+
+/// Palette index of the first green shade.
+const GREEN_SHADE_PALETTE_OFFSET: u8 = 16;
+
+// All colours used by the renderers are defined here.
+
+pub const WHITE_RGB: Rgb<u8> = Rgb([255, 255, 255]);
+pub const BLACK_RGB: Rgb<u8> = Rgb([0, 0, 0]);
+pub const WHITE_RGBA: Rgba<u8> = Rgba([255, 255, 255, 255]);
+pub const BLACK_RGBA: Rgba<u8> = Rgba([0, 0, 0, 255]);
+pub const TRANSPARENT_WHITE_RGBA: Rgba<u8> = Rgba([255, 255, 255, 0]);
+pub const TRANSPARENT_BLACK_RGBA: Rgba<u8> = Rgba([0, 0, 0, 0]);
+pub const BLACK_LUMA: Luma<u8> = Luma([0]);
+
+pub const BLUE_RGBA: Rgba<u8> = Rgba([29, 190, 255, 255]);
+pub const YELLOW2_RGBA: Rgba<u8> = Rgba([255, 219, 166, 255]);
+pub const UNDERGROWTH_RGBA: Rgba<u8> = Rgba([64, 121, 0, 255]);
+
+/// Colour of contours and dot knolls in the contour render.
+pub const CONTOUR_BROWN_RGBA: Rgba<u8> = Rgba([166, 85, 43, 255]);
+/// Colour of the north lines.
+pub const NORTH_LINE_RGBA: Rgba<u8> = Rgba([0, 0, 200, 255]);
+
+/// Cliff colours used when `cliffdebug` is enabled.
+pub const CLIFF2_DEBUG_RGBA: Rgba<u8> = Rgba([100, 0, 100, 255]);
+pub const CLIFF3_DEBUG_RGBA: Rgba<u8> = Rgba([0, 100, 100, 255]);
+pub const CLIFF4_DEBUG_RGBA: Rgba<u8> = Rgba([100, 100, 0, 255]);
+
+/// Colours used by the shapefile renderer.
+pub const SHAPEFILE_BROWN_RGBA: Rgba<u8> = Rgba([255, 150, 80, 255]);
+pub const SHAPEFILE_YELLOW_RGBA: Rgba<u8> = Rgba([255, 184, 83, 255]);
+pub const SHAPEFILE_MARSH_RGBA: Rgba<u8> = Rgba([0, 10, 220, 255]);
+pub const SHAPEFILE_OLIVE_RGBA: Rgba<u8> = Rgba([194, 176, 33, 255]);
 
 /// Our own wrapper around and image buffer that automatically handles drawing with a palette.
 #[derive(Clone)]
@@ -79,8 +118,8 @@ impl PalettedImage {
         encoder.set_depth(png::BitDepth::Eight);
 
         // create and fill palette array from provided palette
-        let mut palette_bytes = [0; 256 * 3];
-        let mut transparency_bytes = [0; 256];
+        let mut palette_bytes = [0; PALETTE_SIZE * 3];
+        let mut transparency_bytes = [0; PALETTE_SIZE];
 
         for (i, color) in palette.colors.iter().enumerate() {
             palette_bytes[i * 3] = color[0];
@@ -91,16 +130,15 @@ impl PalettedImage {
         encoder.set_palette(&palette_bytes);
         encoder.set_trns(&transparency_bytes);
 
-        let mut w = encoder.write_header().expect("Failed to write PNG header");
-        w.write_image_data(self.image.as_raw())
-            .expect("Failed to write PNG data");
+        let mut w = encoder.write_header()?;
+        w.write_image_data(self.image.as_raw())?;
         Ok(())
     }
 }
 
 /// Contains the global color palette for rendering.
 pub struct Palette {
-    colors: [image::Rgba<u8>; 256],
+    colors: [image::Rgba<u8>; PALETTE_SIZE],
 }
 
 impl std::ops::Index<PaletteColorEnum> for Palette {
@@ -119,41 +157,92 @@ impl std::ops::IndexMut<PaletteColorEnum> for Palette {
 
 impl Palette {
     pub fn new(config: &Config) -> Self {
-        let colors = [image::Rgba([0, 0, 0, 0]); 256];
+        let colors = [TRANSPARENT_BLACK_RGBA; PALETTE_SIZE];
 
         let mut palette = Self { colors };
 
         // initialize the palette with the colors from the config, and any hard-coded colors
 
-        palette[PaletteColorEnum::Transparent] = Rgba([255, 255, 255, 0]);
+        palette[PaletteColorEnum::Transparent] = TRANSPARENT_WHITE_RGBA;
 
-        palette[PaletteColorEnum::Yellow2] = Rgba([255, 219, 166, 255]);
+        palette[PaletteColorEnum::Yellow2] = YELLOW2_RGBA;
 
         {
             let num_greenshades = config.greenshades.len();
             let greentone = config.greentone;
 
             assert!(
-                num_greenshades <= 64,
-                "Number of green shades must be between 0 and 64"
+                num_greenshades <= MAX_GREEN_SHADES,
+                "Number of green shades must be between 0 and {MAX_GREEN_SHADES}"
             );
 
             for i in 0..num_greenshades {
-                palette[PaletteColorEnum::GreenShade(i as u8)] = Rgba([
-                    (greentone - greentone / (num_greenshades - 1) as f64 * i as f64) as u8,
-                    (254.0 - (74.0 / (num_greenshades - 1) as f64) * i as f64) as u8,
-                    (greentone - greentone / (num_greenshades - 1) as f64 * i as f64) as u8,
-                    255,
-                ]);
+                palette[PaletteColorEnum::GreenShade(i as u8)] =
+                    green_shade_color(greentone, num_greenshades, i);
             }
         }
 
-        palette[PaletteColorEnum::BackgroundWhite] = Rgba([255, 255, 255, 255]);
-        palette[PaletteColorEnum::Black] = Rgba([0, 0, 0, 255]);
-        palette[PaletteColorEnum::Blue] = Rgba([29, 190, 255, 255]);
-        palette[PaletteColorEnum::Undergrowth] = Rgba([64, 121, 0, 255]);
+        palette[PaletteColorEnum::BackgroundWhite] = WHITE_RGBA;
+        palette[PaletteColorEnum::Black] = BLACK_RGBA;
+        palette[PaletteColorEnum::Blue] = BLUE_RGBA;
+        palette[PaletteColorEnum::Undergrowth] = UNDERGROWTH_RGBA;
 
         palette
+    }
+}
+
+fn green_shade_color(greentone: f64, count: usize, index: usize) -> Rgba<u8> {
+    if count == 1 {
+        return Rgba([greentone as u8, 254, greentone as u8, 255]);
+    }
+    let intervals = (count - 1) as f64;
+    Rgba([
+        (greentone - greentone / intervals * index as f64) as u8,
+        (254.0 - (74.0 / intervals) * index as f64) as u8,
+        (greentone - greentone / intervals * index as f64) as u8,
+        255,
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PaletteColor, green_shade_color};
+
+    #[test]
+    fn one_green_shade_uses_the_first_gradient_color_without_dividing_by_zero() {
+        assert_eq!(
+            green_shade_color(200.0, 1, 0),
+            image::Rgba([200, 254, 200, 255])
+        );
+    }
+
+    #[test]
+    fn palette_pixel_operations_match_the_wrapped_luma_pixel() {
+        use image::Pixel;
+
+        let color = PaletteColor(image::Luma([42]));
+        let other = PaletteColor(image::Luma([10]));
+        assert_eq!(color.map(|value| value + 1).channels(), &[43]);
+        assert_eq!(
+            color
+                .map_with_alpha(|value| value + 1, |alpha| alpha)
+                .channels(),
+            &[43]
+        );
+        assert_eq!(
+            color.map2(&other, |left, right| left - right).channels(),
+            &[32]
+        );
+
+        let mut color = color;
+        color.apply(|value| value + 1);
+        assert_eq!(color.channels(), &[43]);
+        color.apply_with_alpha(|value| value + 1, |alpha| alpha);
+        assert_eq!(color.channels(), &[44]);
+        color.apply2(&other, |left, right| left - right);
+        assert_eq!(color.channels(), &[34]);
+        color.invert();
+        assert_eq!(color.channels(), &[221]);
     }
 }
 
@@ -183,8 +272,11 @@ impl PaletteColorEnum {
             Self::Undergrowth => PaletteColor(Luma([5])),
 
             Self::GreenShade(shade) => {
-                assert!(*shade < 64, "Green shade must be between 0 and 63");
-                PaletteColor(Luma([16 + *shade]))
+                assert!(
+                    (*shade as usize) < MAX_GREEN_SHADES,
+                    "Green shade exceeds the maximum number of green shades"
+                );
+                PaletteColor(Luma([GREEN_SHADE_PALETTE_OFFSET + *shade]))
             }
         }
     }
@@ -195,7 +287,6 @@ impl PaletteColorEnum {
 #[repr(transparent)]
 pub struct PaletteColor(image::Luma<u8>);
 
-#[allow(unused_variables)]
 impl image::Pixel for PaletteColor {
     type Subpixel = u8;
 
@@ -270,14 +361,14 @@ impl image::Pixel for PaletteColor {
     where
         F: FnMut(Self::Subpixel) -> Self::Subpixel,
     {
-        unimplemented!()
+        Self(self.0.map(f))
     }
 
     fn apply<F>(&mut self, f: F)
     where
         F: FnMut(Self::Subpixel) -> Self::Subpixel,
     {
-        unimplemented!()
+        self.0.apply(f);
     }
 
     fn map_with_alpha<F, G>(&self, f: F, g: G) -> Self
@@ -285,7 +376,7 @@ impl image::Pixel for PaletteColor {
         F: FnMut(Self::Subpixel) -> Self::Subpixel,
         G: FnMut(Self::Subpixel) -> Self::Subpixel,
     {
-        unimplemented!()
+        Self(self.0.map_with_alpha(f, g))
     }
 
     fn apply_with_alpha<F, G>(&mut self, f: F, g: G)
@@ -293,25 +384,25 @@ impl image::Pixel for PaletteColor {
         F: FnMut(Self::Subpixel) -> Self::Subpixel,
         G: FnMut(Self::Subpixel) -> Self::Subpixel,
     {
-        unimplemented!()
+        self.0.apply_with_alpha(f, g);
     }
 
     fn map2<F>(&self, other: &Self, f: F) -> Self
     where
         F: FnMut(Self::Subpixel, Self::Subpixel) -> Self::Subpixel,
     {
-        unimplemented!()
+        Self(self.0.map2(&other.0, f))
     }
 
     fn apply2<F>(&mut self, other: &Self, f: F)
     where
         F: FnMut(Self::Subpixel, Self::Subpixel) -> Self::Subpixel,
     {
-        unimplemented!()
+        self.0.apply2(&other.0, f);
     }
 
     fn invert(&mut self) {
-        unimplemented!()
+        self.0.invert();
     }
 
     fn blend(&mut self, other: &Self) {

@@ -45,6 +45,7 @@ pub trait FileSystem: std::fmt::Debug {
     fn rename(&self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<(), io::Error>;
 
     /// Extract a ZIP archive to a directory.
+    #[cfg(feature = "shapefile")]
     fn extract_zip(
         &self,
         archive: impl AsRef<Path>,
@@ -56,7 +57,8 @@ pub trait FileSystem: std::fmt::Debug {
         &self,
         path: impl AsRef<Path>,
     ) -> Result<image::DynamicImage, image::error::ImageError> {
-        let mut reader = image::ImageReader::new(self.open(path).expect("Could not open file"));
+        let file = self.open(path).map_err(image::ImageError::IoError)?;
+        let mut reader = image::ImageReader::new(file);
         reader.set_format(image::ImageFormat::Png);
         // The `image` crate defaults to a 512 MiB allocation ceiling when decoding, which
         // is not a memory measurement — it is a guard against hostile files. Every PNG we
@@ -66,32 +68,20 @@ pub trait FileSystem: std::fmt::Debug {
         reader.limits(image::Limits::no_limits());
         reader.decode()
     }
+}
 
-    /// Read a .shp file. Requires a neighboring .dbf file, and optionally a .shx file to exist.
-    ///
-    /// Implementation details from the [`shapefile::Reader::from_path`] function.
-    fn read_shapefile(
-        &self,
-        shp_file: impl AsRef<Path>,
-    ) -> anyhow::Result<
-        shapefile::Reader<impl std::io::Read + std::io::Seek, impl std::io::Read + std::io::Seek>,
-    > {
-        let shp_file = shp_file.as_ref().to_owned();
-        let dbf_path = shp_file.with_extension("dbf");
-        if !self.exists(&dbf_path) {
-            anyhow::bail!("DBF file not found for shapefile: {}", shp_file.display());
-        }
+#[cfg(test)]
+mod tests {
+    use super::{FileSystem, memory::MemoryFileSystem};
 
-        let dbf_reader = shapefile::dbase::Reader::new(self.open(dbf_path)?)?;
-
-        let shx_path = shp_file.with_extension("shx");
-        let shape_source = self.open(shp_file)?;
-        let shape_reader = if self.exists(&shx_path) {
-            shapefile::ShapeReader::with_shx(shape_source, self.open(shx_path)?)?
-        } else {
-            shapefile::ShapeReader::new(shape_source)?
-        };
-
-        Ok(shapefile::Reader::new(shape_reader, dbf_reader))
+    #[test]
+    fn opening_a_missing_png_returns_an_image_error() {
+        let fs = MemoryFileSystem::new();
+        let error = fs.read_image_png("missing.png").unwrap_err();
+        assert!(matches!(
+            error,
+            image::ImageError::IoError(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+        ));
     }
 }

@@ -1,4 +1,4 @@
-use image::{Rgb, RgbImage};
+use image::RgbImage;
 use log::info;
 use rand::prelude::*;
 use std::borrow::Cow;
@@ -11,6 +11,7 @@ use crate::io::bytes::FromToBytes;
 use crate::io::fs::FileSystem;
 use crate::io::heightmap::HeightMap;
 use crate::io::xyz::XyzInternalReader;
+use crate::palette::{BLACK_RGB, WHITE_RGB};
 use crate::vec2d::Vec2D;
 
 pub fn makecliffs(
@@ -74,11 +75,7 @@ pub fn makecliffs(
         }
     }
 
-    let mut img = RgbImage::from_pixel(
-        (xmax - xmin) as u32,
-        (ymax - ymin) as u32,
-        Rgb([255, 255, 255]),
-    );
+    let mut img = RgbImage::from_pixel((xmax - xmin) as u32, (ymax - ymin) as u32, WHITE_RGB);
 
     let xmin = (xmin / 3.0).floor() * 3.0;
     let ymin = (ymin / 3.0).floor() * 3.0;
@@ -92,7 +89,7 @@ pub fn makecliffs(
     let xyz_file_in = tmpfolder.join("xyztemp.xyz.bin");
 
     let mut rng = rand::rng();
-    let randdist = rand::distr::Bernoulli::new(cliff_thin).unwrap();
+    let randdist = rand::distr::Bernoulli::new(cliff_thin)?;
 
     let mut reader = XyzInternalReader::new(fs.open(&xyz_file_in)?)?;
     while let Some(chunk) = reader.next_chunk()? {
@@ -224,7 +221,7 @@ pub fn makecliffs(
                             {
                                 let p = img.get_pixel(imgx, imgy);
                                 if p[0] == 255 {
-                                    img.put_pixel(imgx, imgy, Rgb([0, 0, 0]));
+                                    img.put_pixel(imgx, imgy, BLACK_RGB);
 
                                     f2_lines.push(
                                         vec![
@@ -267,10 +264,8 @@ pub fn makecliffs(
     let f2_dxf = BinaryDxf::new(Bounds::new(xmin, xmax, ymin, ymax), vec![f2_lines.into()]);
 
     // save binary file
-    let mut f2 = fs
-        .create(tmpfolder.join("c2g.dxf.bin"))
-        .expect("Unable to create file");
-    f2_dxf.to_writer(&mut f2).expect("Cannot write c2g.dxf.bin");
+    let mut f2 = fs.create(tmpfolder.join("c2g.dxf.bin"))?;
+    f2_dxf.to_writer(&mut f2)?;
 
     if config.output_dxf {
         f2_dxf.to_dxf(&mut fs.create(tmpfolder.join("c2g.dxf"))?)?;
@@ -362,22 +357,17 @@ pub fn makecliffs(
     let f3_dxf = BinaryDxf::new(Bounds::new(xmin, xmax, ymin, ymax), vec![f3_lines.into()]);
 
     // save binary file
-    let mut f3 = fs
-        .create(tmpfolder.join("c3g.dxf.bin"))
-        .expect("Unable to create file");
-    f3_dxf.to_writer(&mut f3).expect("Cannot write c3g.dxf.bin");
+    let mut f3 = fs.create(tmpfolder.join("c3g.dxf.bin"))?;
+    f3_dxf.to_writer(&mut f3)?;
 
     if config.output_dxf {
         f3_dxf.to_dxf(&mut fs.create(tmpfolder.join("c3g.dxf"))?)?;
     }
 
     img.write_to(
-        &mut fs
-            .create(tmpfolder.join("c2.png"))
-            .expect("could not save output png"),
+        &mut fs.create(tmpfolder.join("c2.png"))?,
         image::ImageFormat::Png,
-    )
-    .expect("could not save output png");
+    )?;
 
     info!("Done");
     Ok(())

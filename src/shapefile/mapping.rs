@@ -27,26 +27,34 @@ impl FromStr for Mapping {
     type Err = String;
 
     fn from_str(line: &str) -> Result<Self, Self::Err> {
-        let row_data: Vec<&str> = line.trim().split('|').collect();
-        if row_data.len() != 3 {
+        let mut sections = line.trim().split('|');
+        let (Some(_description), Some(isom), Some(conditions_text)) =
+            (sections.next(), sections.next(), sections.next())
+        else {
+            let section_count = line.trim().split('|').count();
             return Err(format!(
                 "vectorconf line does not contain 3 sections separated by '|', it has {}: {}",
-                row_data.len(),
-                line
+                section_count, line
+            ));
+        };
+        if sections.next().is_some() {
+            let section_count = line.trim().split('|').count();
+            return Err(format!(
+                "vectorconf line does not contain 3 sections separated by '|', it has {}: {}",
+                section_count, line
             ));
         }
-        let isom = row_data[1].to_string();
         if isom.is_empty() {
             return Err(format!("ISOM code most not be empty: {line}"));
         }
 
-        let conditions: Vec<Condition> = row_data[2]
+        let conditions: Vec<Condition> = conditions_text
             .split('&')
             .map(|param| {
-                let (operator, d): (Operator, Vec<&str>) = if param.contains("!=") {
-                    (Operator::NotEqual, param.splitn(2, "!=").collect())
-                } else if param.contains("=") {
-                    (Operator::Equal, param.splitn(2, "=").collect())
+                let (operator, key_value) = if let Some(pair) = param.split_once("!=") {
+                    (Operator::NotEqual, pair)
+                } else if let Some(pair) = param.split_once('=') {
+                    (Operator::Equal, pair)
                 } else {
                     return Err(format!(
                         "Condition does not contain a valid operator: {param}"
@@ -54,13 +62,16 @@ impl FromStr for Mapping {
                 };
                 Ok(Condition {
                     operator,
-                    key: d[0].trim().to_string(),
-                    value: d[1].trim().to_string(),
+                    key: key_value.0.trim().to_string(),
+                    value: key_value.1.trim().to_string(),
                 })
             })
             .collect::<Result<Vec<_>, Self::Err>>()?;
 
-        Ok(Self { isom, conditions })
+        Ok(Self {
+            isom: isom.to_string(),
+            conditions,
+        })
     }
 }
 

@@ -4,21 +4,21 @@ use std::{
     io::{self, BufRead},
     path::Path,
     sync::{Arc, Condvar, Mutex},
-    time::Instant,
 };
 
 use anyhow::Context;
 use log::debug;
+use web_time::Instant;
 
 use crate::io::fs::FileSystem;
 
 /// Iterates over the lines in a file and calls the callback with a &str reference to each line.
-/// This function does not allocate new strings for each line, as opposed to using
-/// [`io::BufReader::lines()`] as in [`read_lines`].
+/// The callback can stop iteration by returning an I/O error. This function does not allocate new
+/// strings for each line, as opposed to using [`io::BufReader::lines()`] as in [`read_lines`].
 pub fn read_lines_no_alloc<P>(
     fs: &impl FileSystem,
     filename: P,
-    mut line_callback: impl FnMut(&str),
+    mut line_callback: impl FnMut(&str) -> io::Result<()>,
 ) -> io::Result<()>
 where
     P: AsRef<Path> + Debug,
@@ -43,7 +43,7 @@ where
 
         // the read line contains the newline delimiter, so we need to trim it off
         let line = line_buffer.trim_end();
-        line_callback(line);
+        line_callback(line)?;
         line_buffer.clear();
     }
 

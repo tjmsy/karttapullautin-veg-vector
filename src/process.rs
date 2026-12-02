@@ -1,5 +1,5 @@
 use anyhow::Context;
-use image::{GrayImage, Luma, Rgb, RgbImage, Rgba, RgbaImage};
+use image::{GrayImage, RgbImage, RgbaImage};
 use itertools::izip;
 use las::{PointDataBuilder, Reader};
 use log::debug;
@@ -7,8 +7,6 @@ use log::info;
 use rand::prelude::*;
 use rustc_hash::FxHashMap as HashMap;
 use std::collections::hash_map::Entry;
-use std::error::Error;
-use std::io::BufRead;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,6 +15,10 @@ use std::thread;
 use crate::blocks;
 use crate::cliffs;
 use crate::config::Config;
+use crate::constants::{
+    CROP_CANVAS_MARGIN_PX, GRID_PIXEL_SIZE_M, LAZ_BUFFER_MEMORY_BYTES, PX_PER_M,
+    TILE_EXTRACTION_PADDING_M,
+};
 use crate::contours;
 use crate::crop;
 use crate::io::fs::FileSystem;
@@ -25,6 +27,7 @@ use crate::io::xyz::XyzInternalWriter;
 use crate::io::xyz::XyzRecord;
 use crate::knolls;
 use crate::merge;
+use crate::palette::{BLACK_LUMA, TRANSPARENT_BLACK_RGBA, TRANSPARENT_WHITE_RGBA, WHITE_RGB};
 use crate::plan::InputFileIndex;
 use crate::plan::Operation;
 use crate::plan::Plan;
@@ -37,7 +40,11 @@ use crate::vegetation;
 
 // compute the number of elements we can buffer for 50MB of memory usage during LAZ -> XyzRecord conversion
 const LAZ_BUFFER_SIZE: usize =
-    50 * 1024 * 1024 / (size_of::<las::Point>() + size_of::<XyzRecord>());
+    LAZ_BUFFER_MEMORY_BYTES / (size_of::<las::Point>() + size_of::<XyzRecord>());
+
+// returned when zip (shapefile) inputs are given to a build without the `shapefile` feature
+const SHAPEFILE_FEATURE_DISABLED: &str =
+    "Zip files were given, but pullauta was built without the `shapefile` feature";
 
 /// Launches threads and coordinates the logic for processing multiple files in parallell.
 /// When it returns, all files have been processed and output files have been generated according to
@@ -47,17 +54,31 @@ pub fn launch_threads<F: FileSystem + Send + Clone + 'static>(
     config: Arc<Config>,
     zip_files: &[String],
 ) -> anyhow::Result<()> {
+    launch_threads_for_targets(fs, config, zip_files, None)
+}
+
+pub fn launch_threads_for_targets<F: FileSystem + Send + Clone + 'static>(
+    fs: F,
+    config: Arc<Config>,
+    zip_files: &[String],
+    targets: Option<&[&str]>,
+) -> anyhow::Result<()> {
     // first unzip all zip files (if any) to a temporary folder, so that the threads can access the
     // shapefiles without having to worry about unzipping them in parallel
-    let shapefiletmpdir = PathBuf::from("temp_shapefiles".to_string());
+    let shapefiletmpdir = PathBuf::from("temp_shapefiles");
     fs.create_dir_all(&shapefiletmpdir)
         .context("Could not create temporary folder for shapefiles")?;
     if !zip_files.is_empty() {
-        crate::shapefile::unzip_shapefiles(&fs, zip_files).unwrap();
+        if !cfg!(feature = "shapefile") {
+            anyhow::bail!(SHAPEFILE_FEATURE_DISABLED);
+        }
+        #[cfg(feature = "shapefile")]
+        crate::shapefile::unzip_shapefiles(&fs, zip_files)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     }
 
     // TODO: this is hard-coded but should maybe be configurable?
-    let padding = 127.0;
+    let padding = TILE_EXTRACTION_PADDING_M;
 
     // folder where we store temporary extracted files to process later
     let staging_folder = Path::new("temp_staging");
@@ -65,7 +86,7 @@ pub fn launch_threads<F: FileSystem + Send + Clone + 'static>(
         .context("Could not create staging folder")?;
 
     let timing = Timing::start_now("create_plan");
-    let plan = crate::plan::Plan::new_from_input_files(
+    let mut plan = crate::plan::Plan::new_from_input_files(
         fs.clone(),
         &config.lazfolder,
         &config.batchoutfolder,
@@ -73,6 +94,9 @@ pub fn launch_threads<F: FileSystem + Send + Clone + 'static>(
         padding,
     )
     .context("creating plan")?;
+    if let Some(targets) = targets {
+        plan.retain_targets(targets)?;
+    }
     drop(timing);
 
     if plan.files_to_process().is_empty() {
@@ -84,7 +108,7 @@ pub fn launch_threads<F: FileSystem + Send + Clone + 'static>(
 
     // make sure the output directory exists
     fs.create_dir_all(&config.batchoutfolder)
-        .expect("Could not create output folder");
+        .context("Could not create output folder")?;
 
     // we only need to launch maximum as many threads as there are files to process
     let num_threads = config.processes.min(plan.files_to_process().len() as u64) as usize;
@@ -96,7 +120,7 @@ pub fn launch_threads<F: FileSystem + Send + Clone + 'static>(
     let (tx, rx) = crate::util::make_bounded_queue::<InputFileIndex>((num_threads / 2).max(1));
 
     // do the processing
-    let mut handles: Vec<thread::JoinHandle<()>> = Vec::with_capacity(num_threads);
+    let mut handles: Vec<thread::JoinHandle<anyhow::Result<()>>> = Vec::with_capacity(num_threads);
     for i in 0..num_threads {
         let config = config.clone();
         let fs = fs.clone();
@@ -108,139 +132,147 @@ pub fn launch_threads<F: FileSystem + Send + Clone + 'static>(
             .name(format!("worker_{i}"))
             .spawn(move || {
                 info!("Starting thread");
-                batch_process(&config, &fs, &format!("{}", i + 1), has_zip, arc_plan, rx);
+                batch_process(&config, &fs, &format!("{}", i + 1), has_zip, arc_plan, rx)
             })
-            .expect("Could not spawn thread");
+            .context("Could not spawn worker thread")?;
         handles.push(handle);
     }
 
-    let mut planner = plan.extract_once_planner();
+    let extraction_result = (|| -> anyhow::Result<()> {
+        let mut planner = plan.extract_once_planner();
 
-    let mut writers: HashMap<InputFileIndex, XyzInternalWriter<_>> = HashMap::default();
+        let mut writers: HashMap<InputFileIndex, XyzInternalWriter<_>> = HashMap::default();
 
-    let options = las::ReaderOptions::default().with_laz_parallelism(if config.laz_parallel {
-        las::LazParallelism::Yes
-    } else {
-        las::LazParallelism::No
-    });
-    log::debug!("Using LAZ parallelism: {:?}", config.laz_parallel);
+        let options = las::ReaderOptions::default().with_laz_parallelism(if config.laz_parallel {
+            las::LazParallelism::Yes
+        } else {
+            las::LazParallelism::No
+        });
+        log::debug!("Using LAZ parallelism: {:?}", config.laz_parallel);
 
-    // prepare buffers needed for extraction of LAZ files based on the planned operations
-    let mut records = Vec::with_capacity(LAZ_BUFFER_SIZE);
+        // prepare buffers needed for extraction of LAZ files based on the planned operations
+        let mut records = Vec::with_capacity(LAZ_BUFFER_SIZE);
 
-    let &Config {
-        zoff, thinfactor, ..
-    } = &*config;
+        let &Config {
+            zoff, thinfactor, ..
+        } = &*config;
 
-    let mut rng = rand::rng();
-    let randdist = rand::distr::Bernoulli::new(thinfactor).unwrap();
+        let mut rng = rand::rng();
+        let randdist = rand::distr::Bernoulli::new(thinfactor)?;
 
-    while let Some(ops) = planner.next_operation() {
-        for op in ops {
-            match op {
-                Operation::Extract { from, to } => {
-                    log::trace!("Extracting from {from:?} to {to:?}");
+        while let Some(ops) = planner.next_operation() {
+            for op in ops {
+                match op {
+                    Operation::Extract { from, to } => {
+                        log::trace!("Extracting from {from:?} to {to:?}");
 
-                    let laz_p = plan.get_input_file(from);
+                        let laz_p = plan.get_input_file(from);
 
-                    let mut reader = Reader::with_options(
-                        fs.open(&laz_p.path).expect("Could not open file"),
-                        options,
-                    )
-                    .expect("Could not create reader");
+                        let mut reader = Reader::with_options(fs.open(&laz_p.path)?, options)?;
 
-                    let mut pd = PointDataBuilder::new().for_header(reader.header()).build();
+                        let mut pd = PointDataBuilder::new().for_header(reader.header()).build();
 
-                    loop {
-                        let n = reader
-                            .fill_points(LAZ_BUFFER_SIZE as u64, &mut pd)
-                            .expect("could not read LAZ points");
-                        if n == 0 {
-                            break;
-                        }
-
-                        // for each dependency, we need to check all points against their boundary
-                        // to know if they should be included in the output.
-                        for &to_i in &to {
-                            let to_file = plan.get_input_file(to_i);
-                            let padded_bounds = to_file.header.bounds.expand(padding);
-
-                            let to_self = to_i == from;
-
-                            // convert all read points to records
-                            records.clear();
-                            for (
-                                pt_x,
-                                pt_y,
-                                pt_z,
-                                pt_classification,
-                                pt_number_of_returns,
-                                pt_return_number,
-                            ) in izip!(
-                                pd.x(),
-                                pd.y(),
-                                pd.z(),
-                                pd.classification(),
-                                pd.number_of_returns(),
-                                pd.return_number()
-                            ) {
-                                if (to_self || padded_bounds.contains(pt_x, pt_y))
-                                    && (thinfactor == 1.0 || rng.sample(randdist))
-                                {
-                                    records.push(crate::io::xyz::XyzRecord {
-                                        x: pt_x,
-                                        y: pt_y,
-                                        z: (pt_z + zoff) as f32,
-                                        classification: pt_classification,
-                                        number_of_returns: pt_number_of_returns,
-                                        return_number: pt_return_number,
-                                        ..Default::default()
-                                    });
-                                }
+                        loop {
+                            let n = reader.fill_points(LAZ_BUFFER_SIZE as u64, &mut pd)?;
+                            if n == 0 {
+                                break;
                             }
 
-                            // get or create the writer for this file
-                            let writer = match writers.entry(to_i) {
-                                Entry::Occupied(e) => e.into_mut(),
-                                Entry::Vacant(e) => {
-                                    let outfile = &to_file.staging_path;
-                                    let writer = XyzInternalWriter::new(
-                                        fs.create(outfile)
-                                            .context("Could not create output file")?,
-                                    );
-                                    e.insert(writer)
-                                }
-                            };
+                            // for each dependency, we need to check all points against their boundary
+                            // to know if they should be included in the output.
+                            for &to_i in &to {
+                                let to_file = plan.get_input_file(to_i);
+                                let padded_bounds = to_file.header.bounds.expand(padding);
 
-                            // write all at once
-                            writer
-                                .write_records(&records)
-                                .expect("Could not write records");
+                                let to_self = to_i == from;
+
+                                // convert all read points to records
+                                records.clear();
+                                for (
+                                    pt_x,
+                                    pt_y,
+                                    pt_z,
+                                    pt_classification,
+                                    pt_number_of_returns,
+                                    pt_return_number,
+                                ) in izip!(
+                                    pd.x(),
+                                    pd.y(),
+                                    pd.z(),
+                                    pd.classification(),
+                                    pd.number_of_returns(),
+                                    pd.return_number()
+                                ) {
+                                    if (to_self || padded_bounds.contains(pt_x, pt_y))
+                                        && (thinfactor == 1.0 || rng.sample(randdist))
+                                    {
+                                        records.push(crate::io::xyz::XyzRecord {
+                                            x: pt_x,
+                                            y: pt_y,
+                                            z: (pt_z + zoff) as f32,
+                                            classification: pt_classification,
+                                            number_of_returns: pt_number_of_returns,
+                                            return_number: pt_return_number,
+                                            ..Default::default()
+                                        });
+                                    }
+                                }
+
+                                // get or create the writer for this file
+                                let writer = match writers.entry(to_i) {
+                                    Entry::Occupied(e) => e.into_mut(),
+                                    Entry::Vacant(e) => {
+                                        let outfile = &to_file.staging_path;
+                                        let writer = XyzInternalWriter::new(
+                                            fs.create(outfile)
+                                                .context("Could not create output file")?,
+                                        );
+                                        e.insert(writer)
+                                    }
+                                };
+
+                                // write all at once
+                                writer.write_records(&records)?;
+                            }
                         }
                     }
-                }
-                Operation::Process { tile } => {
-                    log::trace!("Processing tile {tile:?}");
+                    Operation::Process { tile } => {
+                        log::trace!("Processing tile {tile:?}");
 
-                    // make sure we close the file for this tile
-                    if let Some(mut w) = writers.remove(&tile) {
-                        w.finish().context("Could not finish writer")?;
-                    } else {
-                        anyhow::bail!("Internal error: missing writer for tile {tile:?}");
-                    };
+                        // make sure we close the file for this tile
+                        if let Some(mut w) = writers.remove(&tile) {
+                            w.finish().context("Could not finish writer")?;
+                        } else {
+                            anyhow::bail!("Internal error: missing writer for tile {tile:?}");
+                        };
 
-                    // finally post output file for processing!
-                    // This will block the main thread if the queue is full to provide backpressure.
-                    tx.push(tile);
+                        // finally post output file for processing!
+                        // This will block the main thread if the queue is full to provide backpressure.
+                        tx.push(tile);
+                    }
                 }
             }
         }
-    }
+        Ok(())
+    })();
 
     // we are done, close the producer and wait for all threads to exit
     drop(tx);
+    let mut worker_error = None;
     for handle in handles {
-        handle.join().unwrap();
+        match handle.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                worker_error.get_or_insert(error);
+            }
+            Err(_) => {
+                worker_error.get_or_insert_with(|| anyhow::anyhow!("batch worker panicked"));
+            }
+        };
+    }
+    extraction_result?;
+    if let Some(error) = worker_error {
+        return Err(error);
     }
 
     // cleanup extracted shapefiles
@@ -256,7 +288,7 @@ pub fn process_zip(
     tmpfolder: &Path,
     filenames: &[String],
     batch: bool,
-) -> Result<(), Box<dyn Error>> {
+) -> anyhow::Result<()> {
     let mut timing = Timing::start_now("process_zip");
     let &Config {
         pnorthlineswidth,
@@ -268,39 +300,117 @@ pub fn process_zip(
         if !batch && !filenames.is_empty() {
             info!("Rendering shape files");
             timing.start_section("unzip and render shape files");
-            crate::shapefile::unzip_and_render(fs, config, tmpfolder, filenames).unwrap();
+            crate::shapefile::unzip_and_render(fs, config, tmpfolder, filenames)
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         } else {
-            crate::shapefile::render(fs, config, tmpfolder, true).unwrap();
+            crate::shapefile::render(fs, config, tmpfolder, true)
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         }
     }
+    if !cfg!(feature = "shapefile") && !batch && !filenames.is_empty() {
+        return Err(anyhow::anyhow!(SHAPEFILE_FEATURE_DISABLED));
+    }
 
-    info!("Rendering png map with depressions");
+    info!("Rendering png maps");
     timing.start_section("Rendering png map with depressions");
-    render::render(
+    render::render_both(
         fs,
         config,
         thread,
         tmpfolder,
         pnorthlinesangle,
         pnorthlineswidth,
-        false,
     )
-    .unwrap();
-
-    info!("Rendering png map without depressions");
-    timing.start_section("Rendering png map without depressions");
-    render::render(
-        fs,
-        config,
-        thread,
-        tmpfolder,
-        pnorthlinesangle,
-        pnorthlineswidth,
-        true,
-    )
-    .unwrap();
+    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
 
     Ok(())
+}
+
+fn parse_xyz_value<T: std::str::FromStr>(
+    value: Option<&str>,
+    line_number: usize,
+    field: &str,
+) -> std::io::Result<T> {
+    value
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("line {line_number}: missing {field}"),
+            )
+        })?
+        .parse()
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("line {line_number}: invalid {field}"),
+            )
+        })
+}
+
+fn parse_xyz_line(line: &str, line_number: usize) -> std::io::Result<Option<XyzRecord>> {
+    if line.trim().is_empty() {
+        return Ok(None);
+    }
+    let mut parts = line.split_whitespace();
+    let x: f64 = parse_xyz_value(parts.next(), line_number, "x coordinate")?;
+    let y: f64 = parse_xyz_value(parts.next(), line_number, "y coordinate")?;
+    let z: f64 = parse_xyz_value(parts.next(), line_number, "elevation")?;
+    if !(x.is_finite() && y.is_finite() && z.is_finite() && (z as f32).is_finite()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("line {line_number}: coordinates and elevation must be finite"),
+        ));
+    }
+    let classification = parts.next().map_or(Ok(2), |value| {
+        parse_xyz_value(Some(value), line_number, "classification")
+    })?;
+    let number_of_returns = parts.next().map_or(Ok(0), |value| {
+        parse_xyz_value(Some(value), line_number, "number of returns")
+    })?;
+    let return_number = parts.next().map_or(Ok(0), |value| {
+        parse_xyz_value(Some(value), line_number, "return number")
+    })?;
+    Ok(Some(XyzRecord {
+        x,
+        y,
+        z: z as f32,
+        classification,
+        number_of_returns,
+        return_number,
+        ..Default::default()
+    }))
+}
+
+pub(crate) fn read_world_file(fs: &impl FileSystem, path: &Path) -> anyhow::Result<[f64; 6]> {
+    let text = fs.read_to_string(path)?;
+    let values: Vec<f64> = text
+        .split_whitespace()
+        .map(str::parse)
+        .collect::<Result<_, _>>()?;
+    anyhow::ensure!(
+        values.len() == 6 && values.iter().all(|value| value.is_finite()),
+        "{} must contain six finite world-file values",
+        path.display()
+    );
+    Ok([
+        values[0], values[1], values[2], values[3], values[4], values[5],
+    ])
+}
+
+fn crop_canvas_dimension(extent: f64, scalefactor: f64) -> anyhow::Result<u32> {
+    anyhow::ensure!(
+        extent.is_finite() && extent >= 0.0 && scalefactor.is_finite() && scalefactor > 0.0,
+        "invalid map bounds or scale for crop canvas"
+    );
+    checked_image_dimension(extent * PX_PER_M / scalefactor + CROP_CANVAS_MARGIN_PX)
+}
+
+fn checked_image_dimension(pixels: f64) -> anyhow::Result<u32> {
+    anyhow::ensure!(
+        pixels.is_finite() && pixels > 0.0 && pixels <= f64::from(u32::MAX),
+        "image dimensions exceed the supported range"
+    );
+    Ok(pixels as u32)
 }
 
 pub fn process_tile(
@@ -310,10 +420,9 @@ pub fn process_tile(
     tmpfolder: &Path,
     input_file: &Path,
     skip_rendering: bool,
-) -> Result<(), Box<dyn Error>> {
+) -> anyhow::Result<()> {
     let mut timing = Timing::start_now("process_tile");
-    fs.create_dir_all(tmpfolder)
-        .expect("Could not create tmp folder");
+    fs.create_dir_all(tmpfolder)?;
 
     let &Config {
         pnorthlinesangle,
@@ -327,7 +436,7 @@ pub fn process_tile(
 
     let filename = input_file
         .file_name()
-        .ok_or_else(|| format!("No extension for input file {}", input_file.display()))?
+        .ok_or_else(|| anyhow::anyhow!("No extension for input file {}", input_file.display()))?
         .to_string_lossy()
         .to_lowercase();
 
@@ -340,32 +449,17 @@ pub fn process_tile(
         info!("Converting points from .xyz to internal binary format");
 
         debug!("Writing records to {:?}", target_file);
-        let mut writer =
-            XyzInternalWriter::new(fs.create(&target_file).expect("Could not create writer"));
+        let mut writer = XyzInternalWriter::new(fs.create(&target_file)?);
+        let mut line_number = 0usize;
         read_lines_no_alloc(fs, input_file, |line| {
-            let mut parts = line.split(' ');
-            let x = parts.next().unwrap().parse::<f64>().unwrap();
-            let y = parts.next().unwrap().parse::<f64>().unwrap();
-            let z = parts.next().unwrap().parse::<f32>().unwrap();
-
-            let classification = parts.next().unwrap_or("2").parse::<u8>().unwrap();
-            let number_of_returns = parts.next().unwrap_or("0").parse::<u8>().unwrap();
-            let return_number = parts.next().unwrap_or("0").parse::<u8>().unwrap();
-
-            writer
-                .write_records(&[crate::io::xyz::XyzRecord {
-                    x,
-                    y,
-                    z,
-                    classification,
-                    number_of_returns,
-                    return_number,
-                    ..Default::default()
-                }])
-                .expect("Could not write record");
+            line_number += 1;
+            if let Some(record) = parse_xyz_line(line, line_number)? {
+                writer.write_records(&[record])?;
+            }
+            Ok(())
         })
-        .expect("Could not read file");
-        writer.finish().expect("Unable to finish writing");
+        .with_context(|| format!("reading XYZ input {}", input_file.display()))?;
+        writer.finish()?;
     } else if filename.ends_with(".laz") || filename.ends_with(".las") {
         info!("Converting points from .laz/laz to internal binary format");
         let &Config {
@@ -382,25 +476,22 @@ pub fn process_tile(
         }
 
         let mut rng = rand::rng();
-        let randdist = rand::distr::Bernoulli::new(thinfactor).unwrap();
+        let randdist = rand::distr::Bernoulli::new(thinfactor)?;
 
         let options = las::ReaderOptions::default().with_laz_parallelism(if config.laz_parallel {
             las::LazParallelism::Yes
         } else {
             las::LazParallelism::No
         });
-        let mut reader =
-            Reader::with_options(fs.open(input_file).expect("Could not open file"), options)
-                .expect("Could not create reader");
+        let mut reader = Reader::with_options(fs.open(input_file)?, options)?;
 
         debug!("Writing records to {:?}", target_file);
-        let mut writer =
-            XyzInternalWriter::new(fs.create(&target_file).expect("Could not create writer"));
+        let mut writer = XyzInternalWriter::new(fs.create(&target_file)?);
 
         let mut records = Vec::with_capacity(LAZ_BUFFER_SIZE);
         let mut pd = PointDataBuilder::new().for_header(reader.header()).build();
         loop {
-            let n = reader.fill_points(LAZ_BUFFER_SIZE as u64, &mut pd).unwrap();
+            let n = reader.fill_points(LAZ_BUFFER_SIZE as u64, &mut pd)?;
 
             if n == 0 {
                 break;
@@ -432,13 +523,15 @@ pub fn process_tile(
             // write all at once
             writer.write_records(&records)?;
         }
-        writer.finish().expect("Unable to finish writing");
+        writer.finish()?;
     } else if filename.ends_with(".xyz.bin") {
         info!("Copying input file");
-        fs.copy(input_file, target_file)
-            .expect("Could not copy file");
+        fs.copy(input_file, target_file)?;
     } else {
-        return Err(format!("Unsupported input file: {}", input_file.display()).into());
+        return Err(anyhow::anyhow!(
+            "Unsupported input file: {}",
+            input_file.display()
+        ));
     }
 
     info!("Done");
@@ -460,8 +553,13 @@ pub fn process_tile(
         tmpfolder,
         "xyztemp.xyz.bin", //point cloud in
     )
-    .expect("contour generation failed");
-    xyz_03.to_file(fs, tmpfolder.join("xyz_03.hmap")).unwrap();
+    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    xyz_03
+        .to_file(
+            fs,
+            tmpfolder.join(if vegeonly { "xyz2.hmap" } else { "xyz_03.hmap" }),
+        )
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
 
     if !(vegeonly || cliffsonly) {
         contours::heightmap2contours(
@@ -472,13 +570,14 @@ pub fn process_tile(
             "contours03.dxf.bin", // dxf curves generated from the heightmap
             config.output_dxf,
         )
-        .expect("contour generation failed");
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     }
     drop(xyz_03);
 
     // copy the generated heightmap
-    fs.copy(tmpfolder.join("xyz_03.hmap"), tmpfolder.join("xyz2.hmap"))
-        .expect("Could not copy file");
+    if !vegeonly {
+        fs.copy(tmpfolder.join("xyz_03.hmap"), tmpfolder.join("xyz2.hmap"))?;
+    }
 
     let &Config {
         contour_interval,
@@ -491,7 +590,7 @@ pub fn process_tile(
         if basemapcontours != 0.0 {
             info!("Basemap contours");
             let xyz2 = HeightMap::from_file(fs, tmpfolder.join("xyz2.hmap"))
-                .expect("could not read xyz2 heightmap");
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
             contours::heightmap2contours(
                 fs,
                 tmpfolder,
@@ -500,23 +599,24 @@ pub fn process_tile(
                 "basemap.dxf.bin", // generate dxf contours
                 config.output_dxf,
             )
-            .expect("contour generation failed");
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         }
         if !skipknolldetection {
             info!("Knoll detection part 2");
             timing.start_section("knoll detection part 2");
-            knolls::knolldetector(fs, config, tmpfolder).unwrap();
+            knolls::knolldetector(fs, config, tmpfolder)?;
         }
         info!("Contour generation part 1");
         timing.start_section("contour generation part 1");
-        knolls::xyzknolls(fs, config, tmpfolder).unwrap(); // modifies the heightmap (but does not change dimensions
+        knolls::xyzknolls(fs, config, tmpfolder)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?; // modifies the heightmap (but does not change dimensions
 
         info!("Contour generation part 2");
         timing.start_section("contour generation part 2");
         if !skipknolldetection {
             // contours 2.5
             let xyz_knolls = HeightMap::from_file(fs, tmpfolder.join("xyz_knolls.hmap"))
-                .expect("could not read xyz_knolls heightmap");
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
             contours::heightmap2contours(
                 fs,
                 tmpfolder,
@@ -525,10 +625,10 @@ pub fn process_tile(
                 "out.dxf.bin", // generates dxf curves
                 config.output_dxf,
             )
-            .unwrap();
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         } else {
             let hmap = contours::xyz2heightmap(fs, config, tmpfolder, "xyztemp.xyz.bin")
-                .expect("could not generate heightmap");
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
             contours::heightmap2contours(
                 fs,
                 tmpfolder,
@@ -537,64 +637,83 @@ pub fn process_tile(
                 "out.dxf.bin", // generate dxf curves
                 config.output_dxf,
             )
-            .unwrap();
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         }
         info!("Contour generation part 3");
         timing.start_section("contour generation part 3");
-        merge::smoothjoin(fs, config, tmpfolder).unwrap();
+        merge::smoothjoin(fs, config, tmpfolder)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
 
         info!("Contour generation part 4");
         timing.start_section("contour generation part 4");
-        knolls::dotknolls(fs, config, tmpfolder).unwrap();
+        knolls::dotknolls(fs, config, tmpfolder)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     }
 
     if !cliffsonly && !contoursonly {
         info!("Vegetation generation");
         timing.start_section("vegetation generation");
-        vegetation::makevege(fs, config, tmpfolder).unwrap();
+        vegetation::makevege(fs, config, tmpfolder)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     }
 
     if !vegeonly && !contoursonly {
         info!("Cliff generation");
         timing.start_section("cliff generation");
-        cliffs::makecliffs(fs, config, tmpfolder).unwrap();
+        cliffs::makecliffs(fs, config, tmpfolder)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     }
     if !vegeonly && !contoursonly && !cliffsonly && config.detectbuildings {
         info!("Detecting buildings");
         timing.start_section("detecting buildings");
-        blocks::blocks(fs, tmpfolder).unwrap();
+        blocks::blocks(fs, tmpfolder).map_err(|error| anyhow::anyhow!(error.to_string()))?;
     }
-    if !skip_rendering && !vegeonly && !contoursonly && !cliffsonly {
-        info!("Rendering png map with depressions");
+    if config.vector_output && vegeonly {
+        timing.start_section("water cells");
+        vegetation::watercells(fs, config, tmpfolder)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        if !config.savetempfiles {
+            for name in ["xyztemp.xyz.bin", "xyz2.hmap"] {
+                fs.remove_file(tmpfolder.join(name))?;
+            }
+        }
+    } else if config.vector_output && !vegeonly && !contoursonly && !cliffsonly {
+        info!("Vector output");
+        // the formlines come from draw_curves, also without an image
+        timing.start_section("formlines");
+        let mut img = RgbaImage::from_pixel(1, 1, TRANSPARENT_BLACK_RGBA);
+        render::draw_curves(fs, config, &mut img, tmpfolder, false, false)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        timing.start_section("water cells");
+        vegetation::watercells(fs, config, tmpfolder)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        timing.start_section("dxf of the final layers");
+        for name in ["out2", "formlines", "c2g", "c3g", "dotknolls"] {
+            let bin = tmpfolder.join(format!("{name}.dxf.bin"));
+            if fs.exists(&bin) {
+                let dxf = tmpfolder.join(format!("{name}.dxf"));
+                crate::io::bin2dxf(fs, &bin.to_string_lossy(), &dxf.to_string_lossy())
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            }
+        }
+    } else if !skip_rendering && !vegeonly && !contoursonly && !cliffsonly {
+        info!("Rendering png maps");
         timing.start_section("rendering png map with depressions");
-        render::render(
+        render::render_both(
             fs,
             config,
             thread,
             tmpfolder,
             pnorthlinesangle,
             pnorthlineswidth,
-            false,
         )
-        .unwrap();
-
-        info!("Rendering png map without depressions");
-        timing.start_section("rendering png map without depressions");
-        render::render(
-            fs,
-            config,
-            thread,
-            tmpfolder,
-            pnorthlinesangle,
-            pnorthlineswidth,
-            true,
-        )
-        .unwrap();
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     } else if contoursonly {
         info!("Rendering formlines");
         timing.start_section("rendering formlines");
-        let mut img = RgbaImage::from_pixel(1, 1, Rgba([0, 0, 0, 0]));
-        render::draw_curves(fs, config, &mut img, tmpfolder, false, false).unwrap();
+        let mut img = RgbaImage::from_pixel(1, 1, TRANSPARENT_BLACK_RGBA);
+        render::draw_curves(fs, config, &mut img, tmpfolder, false, false)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     } else {
         info!("Skipped rendering");
     }
@@ -609,7 +728,7 @@ pub fn batch_process(
     has_zip: bool,
     plan: Arc<Plan>,
     rx: Consumer<InputFileIndex>,
-) {
+) -> anyhow::Result<()> {
     let &Config {
         vegeonly,
         cliffsonly,
@@ -623,448 +742,451 @@ pub fn batch_process(
 
     let Config { batchoutfolder, .. } = conf;
 
-    // take input files from queue until there are no more
+    let mut worker_error = None;
+    // Keep draining the queue after a failed tile so the producer cannot block
+    // forever when all workers have encountered an error.
     while let Some(laz_path) = rx.pop() {
-        let file_to_process = plan.get_input_file(laz_path);
-
-        let infile = file_to_process.path.as_path();
-        let laz = infile.file_stem().unwrap().to_str().unwrap();
-        let outfile = file_to_process.output_path.as_path();
-
-        info!("{} -> {}", infile.display(), outfile.display());
-
-        let Rect {
-            minx,
-            miny,
-            maxx,
-            maxy,
-        } = file_to_process.header.bounds;
-
-        // we need to move the input points from the staging to our own temporary folder
-        let tmp_filename = PathBuf::from(format!("temp{thread}.xyz.bin"));
-        debug!(
-            "Moving input file {} -> {}",
-            file_to_process.staging_path.display(),
-            tmp_filename.display()
-        );
-        fs.rename(&file_to_process.staging_path, &tmp_filename)
-            .expect("Could not move file to temporary folder");
-
-        let tmpfolder = PathBuf::from(format!("temp{thread}"));
-
-        if !has_zip {
-            // Delete artifacts of a previous run where there would have been a zip
-            let low_file = tmpfolder.join("low.png");
-            if fs.exists(&low_file) {
-                fs.remove_file(low_file).unwrap();
-            }
-            let high_file = tmpfolder.join("high.png");
-            if fs.exists(&high_file) {
-                fs.remove_file(high_file).unwrap();
-            }
+        if worker_error.is_some() {
+            continue;
         }
+        let tile_name = format!("{laz_path:?}");
+        let tile_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (|| -> anyhow::Result<()> {
+                let file_to_process = plan.get_input_file(laz_path);
 
-        // Process the tile
-        process_tile(fs, conf, thread, &tmpfolder, &tmp_filename, has_zip).unwrap();
+                let infile = file_to_process.path.as_path();
+                let laz = infile
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("invalid input filename {}", infile.display())
+                    })?;
+                let outfile = file_to_process.output_path.as_path();
 
-        if has_zip && !vegeonly && !cliffsonly && !contoursonly {
-            process_zip(fs, conf, thread, &tmpfolder, &[], true).unwrap();
-        }
+                info!("{} -> {}", infile.display(), outfile.display());
 
-        // crop
-        let tfw_in = PathBuf::from(format!("pullautus{thread}.pgw"));
-        if fs.exists(&tfw_in) {
-            let mut lines = fs.open(&tfw_in).expect("PGW file does not exist").lines();
-            let tfw0 = lines
-                .next()
-                .expect("no 1 line")
-                .expect("Could not read line 1")
-                .parse::<f64>()
-                .unwrap();
-            let tfw1 = lines
-                .next()
-                .expect("no 2 line")
-                .expect("Could not read line 2")
-                .parse::<f64>()
-                .unwrap();
-            let tfw2 = lines
-                .next()
-                .expect("no 3 line")
-                .expect("Could not read line 3")
-                .parse::<f64>()
-                .unwrap();
-            let tfw3 = lines
-                .next()
-                .expect("no 4 line")
-                .expect("Could not read line 4")
-                .parse::<f64>()
-                .unwrap();
-            let tfw4 = lines
-                .next()
-                .expect("no 5 line")
-                .expect("Could not read line 5")
-                .parse::<f64>()
-                .unwrap();
-            let tfw5 = lines
-                .next()
-                .expect("no 6 line")
-                .expect("Could not read line 6")
-                .parse::<f64>()
-                .unwrap();
-
-            drop(lines);
-
-            let dx = minx - tfw4;
-            let dy = -maxy + tfw5;
-
-            let mut pgw_file_out = fs.create(&tfw_in).expect("Unable to create file");
-            write!(
-                &mut pgw_file_out,
-                "{}\r\n{}\r\n{}\r\n{}\r\n{}\r\n{}\r\n",
-                tfw0,
-                tfw1,
-                tfw2,
-                tfw3,
-                minx + tfw0 / 2.0,
-                maxy - tfw0 / 2.0
-            )
-            .expect("Unable to write to file");
-
-            drop(pgw_file_out);
-            fs.copy(
-                Path::new(&format!("pullautus{thread}.pgw")),
-                Path::new(&format!("pullautus_depr{thread}.pgw")),
-            )
-            .expect("Could not copy file");
-
-            let orig_img = fs
-                .read_image_png(format!("pullautus{thread}.png"))
-                .expect("Opening image failed");
-            let mut img = RgbImage::from_pixel(
-                ((maxx - minx) * 600.0 / 254.0 / scalefactor + 2.0) as u32,
-                ((maxy - miny) * 600.0 / 254.0 / scalefactor + 2.0) as u32,
-                Rgb([255, 255, 255]),
-            );
-            image::imageops::overlay(
-                &mut img,
-                &orig_img.to_rgb8(),
-                (-dx * 600.0 / 254.0 / scalefactor) as i64,
-                (-dy * 600.0 / 254.0 / scalefactor) as i64,
-            );
-
-            img.write_to(
-                &mut fs
-                    .create(format!("pullautus{thread}.png"))
-                    .expect("could not save output png"),
-                image::ImageFormat::Png,
-            )
-            .expect("could not save output png");
-
-            let orig_img = fs
-                .read_image_png(format!("pullautus_depr{thread}.png"))
-                .expect("Opening image failed");
-            let mut img = RgbImage::from_pixel(
-                ((maxx - minx) * 600.0 / 254.0 / scalefactor + 2.0) as u32,
-                ((maxy - miny) * 600.0 / 254.0 / scalefactor + 2.0) as u32,
-                Rgb([255, 255, 255]),
-            );
-            image::imageops::overlay(
-                &mut img,
-                &orig_img.to_rgb8(),
-                (-dx * 600.0 / 254.0 / scalefactor) as i64,
-                (-dy * 600.0 / 254.0 / scalefactor) as i64,
-            );
-
-            img.write_to(
-                &mut fs
-                    .create(format!("pullautus_depr{thread}.png"))
-                    .expect("could not save output png"),
-                image::ImageFormat::Png,
-            )
-            .expect("could not save output png");
-
-            fs.copy(format!("pullautus{thread}.png"), outfile)
-                .expect("Could not copy file to output folder");
-            fs.copy(
-                format!("pullautus{thread}.pgw"),
-                format!("{batchoutfolder}/{laz}.pgw"),
-            )
-            .expect("Could not copy file to output folder");
-            fs.copy(
-                format!("pullautus_depr{thread}.png"),
-                format!("{batchoutfolder}/{laz}_depr.png"),
-            )
-            .expect("Could not copy file to output folder");
-            fs.copy(
-                format!("pullautus_depr{thread}.pgw"),
-                format!("{batchoutfolder}/{laz}_depr.pgw"),
-            )
-            .expect("Could not copy file to output folder");
-        }
-
-        if savetempfiles {
-            if !contoursonly && !cliffsonly {
-                let path = format!("temp{thread}/undergrowth.pgw");
-                let tfw_in = Path::new(&path);
-                let mut lines = fs.open(tfw_in).expect("PGW file does not exist").lines();
-                let tfw0 = lines
-                    .next()
-                    .expect("no 1 line")
-                    .expect("Could not read line 1")
-                    .parse::<f64>()
-                    .unwrap();
-                let tfw1 = lines
-                    .next()
-                    .expect("no 2 line")
-                    .expect("Could not read line 2")
-                    .parse::<f64>()
-                    .unwrap();
-                let tfw2 = lines
-                    .next()
-                    .expect("no 3 line")
-                    .expect("Could not read line 3")
-                    .parse::<f64>()
-                    .unwrap();
-                let tfw3 = lines
-                    .next()
-                    .expect("no 4 line")
-                    .expect("Could not read line 4")
-                    .parse::<f64>()
-                    .unwrap();
-                let tfw4 = lines
-                    .next()
-                    .expect("no 5 line")
-                    .expect("Could not read line 5")
-                    .parse::<f64>()
-                    .unwrap();
-                let tfw5 = lines
-                    .next()
-                    .expect("no 6 line")
-                    .expect("Could not read line 6")
-                    .parse::<f64>()
-                    .unwrap();
-
-                let dx = minx - tfw4;
-                let dy = -maxy + tfw5;
-
-                let mut pgw_file_out = fs
-                    .create(PathBuf::from(&format!(
-                        "{batchoutfolder}/{laz}_undergrowth.pgw"
-                    )))
-                    .expect("Unable to create file");
-                write!(
-                    &mut pgw_file_out,
-                    "{}\r\n{}\r\n{}\r\n{}\r\n{}\r\n{}\r\n",
-                    tfw0,
-                    tfw1,
-                    tfw2,
-                    tfw3,
-                    minx + tfw0 / 2.0,
-                    maxy - tfw0 / 2.0
-                )
-                .expect("Unable to write to file");
-                drop(pgw_file_out);
-
-                let mut orig_img_reader = image::ImageReader::new(
-                    fs.open(format!("temp{thread}/undergrowth.png"))
-                        .expect("Opening undergrowth image failed"),
-                );
-                orig_img_reader.set_format(image::ImageFormat::Png);
-                orig_img_reader.no_limits();
-                let orig_img = orig_img_reader.decode().unwrap();
-                let mut img = RgbaImage::from_pixel(
-                    ((maxx - minx) * 600.0 / 254.0 / scalefactor + 2.0) as u32,
-                    ((maxy - miny) * 600.0 / 254.0 / scalefactor + 2.0) as u32,
-                    Rgba([255, 255, 255, 0]),
-                );
-                image::imageops::overlay(
-                    &mut img,
-                    &orig_img,
-                    (-dx * 600.0 / 254.0 / scalefactor) as i64,
-                    (-dy * 600.0 / 254.0 / scalefactor) as i64,
-                );
-
-                img.write_to(
-                    &mut fs
-                        .create(format!("{batchoutfolder}/{laz}_undergrowth.png"))
-                        .expect("could not save output png"),
-                    image::ImageFormat::Png,
-                )
-                .expect("could not save output png");
-
-                let mut orig_img_reader = image::ImageReader::new(
-                    fs.open(format!("temp{thread}/vegetation.png"))
-                        .expect("Opening vegetation image failed"),
-                );
-                orig_img_reader.set_format(image::ImageFormat::Png);
-                orig_img_reader.no_limits();
-                let orig_img = orig_img_reader.decode().unwrap();
-                let mut img = RgbImage::from_pixel(
-                    ((maxx - minx) + 1.0) as u32,
-                    ((maxy - miny) + 1.0) as u32,
-                    Rgb([255, 255, 255]),
-                );
-                image::imageops::overlay(&mut img, &orig_img.to_rgb8(), -dx as i64, -dy as i64);
-
-                img.write_to(
-                    &mut fs
-                        .create(format!("{batchoutfolder}/{laz}_vege.png"))
-                        .expect("could not save output png"),
-                    image::ImageFormat::Png,
-                )
-                .expect("could not save output png");
-
-                let mut pgw_file_out = fs
-                    .create(format!("{batchoutfolder}/{laz}_vege.pgw"))
-                    .expect("Unable to create file");
-                write!(
-                    &mut pgw_file_out,
-                    "1.0\r\n0.0\r\n0.0\r\n-1.0\r\n{}\r\n{}\r\n",
-                    minx + 0.5,
-                    maxy - 0.5
-                )
-                .expect("Unable to write to file");
-
-                drop(pgw_file_out);
-
-                if vege_bitmode {
-                    let mut orig_img_reader = image::ImageReader::new(
-                        fs.open(format!("temp{thread}/vegetation_bit.png"))
-                            .expect("Opening vegetation bit bit image failed"),
-                    );
-                    orig_img_reader.set_format(image::ImageFormat::Png);
-                    orig_img_reader.no_limits();
-                    let orig_img = orig_img_reader.decode().unwrap();
-                    let mut img = GrayImage::from_pixel(
-                        ((maxx - minx) + 1.0) as u32,
-                        ((maxy - miny) + 1.0) as u32,
-                        Luma([0]),
-                    );
-                    image::imageops::overlay(
-                        &mut img,
-                        &orig_img.to_luma8(),
-                        -dx as i64,
-                        -dy as i64,
-                    );
-                    img.write_to(
-                        &mut fs
-                            .create(format!("{batchoutfolder}/{laz}_vege_bit.png"))
-                            .expect("could not save output png"),
-                        image::ImageFormat::Png,
-                    )
-                    .expect("could not save output png");
-
-                    let mut orig_img_reader = image::ImageReader::new(
-                        fs.open(format!("temp{thread}/undergrowth_bit.png"))
-                            .expect("Opening undergrowth bit image failed"),
-                    );
-                    orig_img_reader.set_format(image::ImageFormat::Png);
-                    orig_img_reader.no_limits();
-                    let orig_img = orig_img_reader.decode().unwrap();
-                    let mut img = GrayImage::from_pixel(
-                        ((maxx - minx) + 1.0) as u32,
-                        ((maxy - miny) + 1.0) as u32,
-                        Luma([0]),
-                    );
-                    image::imageops::overlay(
-                        &mut img,
-                        &orig_img.to_luma8(),
-                        -dx as i64,
-                        -dy as i64,
-                    );
-                    img.write_to(
-                        &mut fs
-                            .create(format!("{batchoutfolder}/{laz}_undergrowth_bit.png"))
-                            .expect("could not save output png"),
-                        image::ImageFormat::Png,
-                    )
-                    .expect("could not save output png");
-
-                    fs.copy(
-                        format!("{batchoutfolder}/{laz}_vege.pgw"),
-                        format!("{batchoutfolder}/{laz}_vege_bit.pgw"),
-                    )
-                    .expect("Could not copy file");
-
-                    fs.copy(
-                        format!("{batchoutfolder}/{laz}_vege.pgw"),
-                        format!("{batchoutfolder}/{laz}_undergrowth_bit.pgw"),
-                    )
-                    .expect("Could not copy file");
-                }
-            }
-
-            let out2_path = PathBuf::from(format!("temp{thread}/out2.dxf.bin"));
-            if fs.exists(&out2_path) {
-                crop::polylinebindxfcrop(
-                    fs,
-                    &out2_path,
-                    Path::new(&format!("{batchoutfolder}/{laz}_contours.dxf.bin")),
-                    conf.output_dxf,
+                let Rect {
                     minx,
                     miny,
                     maxx,
                     maxy,
-                )
-                .unwrap();
-            }
-            let dxf_files = ["c2g", "c3g", "contours03", "detected", "formlines"];
-            for dxf_file in dxf_files.iter() {
-                let dxf_path = PathBuf::from(format!("temp{thread}/{dxf_file}.dxf.bin"));
-                if fs.exists(&dxf_path) {
+                } = file_to_process.header.bounds;
+
+                // we need to move the input points from the staging to our own temporary folder
+                let tmp_filename = PathBuf::from(format!("temp{thread}.xyz.bin"));
+                debug!(
+                    "Moving input file {} -> {}",
+                    file_to_process.staging_path.display(),
+                    tmp_filename.display()
+                );
+                fs.rename(&file_to_process.staging_path, &tmp_filename)?;
+
+                let tmpfolder = PathBuf::from(format!("temp{thread}"));
+
+                if !has_zip {
+                    // Delete artifacts of a previous run where there would have been a zip
+                    let low_file = tmpfolder.join("low.png");
+                    if fs.exists(&low_file) {
+                        fs.remove_file(low_file)?;
+                    }
+                    let high_file = tmpfolder.join("high.png");
+                    if fs.exists(&high_file) {
+                        fs.remove_file(high_file)?;
+                    }
+                }
+
+                // Process the tile
+                process_tile(fs, conf, thread, &tmpfolder, &tmp_filename, has_zip)?;
+                if vegeonly && conf.vector_output && !savetempfiles {
+                    fs.remove_file(&tmp_filename)?;
+                }
+
+                if has_zip && !vegeonly && !cliffsonly && !contoursonly {
+                    process_zip(fs, conf, thread, &tmpfolder, &[], true)?;
+                }
+
+                // crop
+                let tfw_in = PathBuf::from(format!("pullautus{thread}.pgw"));
+                if fs.exists(&tfw_in) {
+                    let [tfw0, tfw1, tfw2, tfw3, tfw4, tfw5] = read_world_file(fs, &tfw_in)?;
+
+                    let dx = minx - tfw4;
+                    let dy = -maxy + tfw5;
+
+                    let mut pgw_file_out = fs.create(&tfw_in)?;
+                    write!(
+                        &mut pgw_file_out,
+                        "{}\r\n{}\r\n{}\r\n{}\r\n{}\r\n{}\r\n",
+                        tfw0,
+                        tfw1,
+                        tfw2,
+                        tfw3,
+                        minx + tfw0 / 2.0,
+                        maxy - tfw0 / 2.0
+                    )?;
+
+                    drop(pgw_file_out);
+                    fs.copy(
+                        Path::new(&format!("pullautus{thread}.pgw")),
+                        Path::new(&format!("pullautus_depr{thread}.pgw")),
+                    )?;
+
+                    let orig_img = fs.read_image_png(format!("pullautus{thread}.png"))?;
+                    let mut img = RgbImage::from_pixel(
+                        crop_canvas_dimension(maxx - minx, scalefactor)?,
+                        crop_canvas_dimension(maxy - miny, scalefactor)?,
+                        WHITE_RGB,
+                    );
+                    image::imageops::overlay(
+                        &mut img,
+                        &orig_img.to_rgb8(),
+                        (-dx * PX_PER_M / scalefactor) as i64,
+                        (-dy * PX_PER_M / scalefactor) as i64,
+                    );
+
+                    img.write_to(
+                        &mut fs.create(format!("pullautus{thread}.png"))?,
+                        image::ImageFormat::Png,
+                    )?;
+
+                    let orig_img = fs.read_image_png(format!("pullautus_depr{thread}.png"))?;
+                    let mut img = RgbImage::from_pixel(
+                        crop_canvas_dimension(maxx - minx, scalefactor)?,
+                        crop_canvas_dimension(maxy - miny, scalefactor)?,
+                        WHITE_RGB,
+                    );
+                    image::imageops::overlay(
+                        &mut img,
+                        &orig_img.to_rgb8(),
+                        (-dx * PX_PER_M / scalefactor) as i64,
+                        (-dy * PX_PER_M / scalefactor) as i64,
+                    );
+
+                    img.write_to(
+                        &mut fs.create(format!("pullautus_depr{thread}.png"))?,
+                        image::ImageFormat::Png,
+                    )?;
+
+                    fs.copy(format!("pullautus{thread}.png"), outfile)?;
+                    fs.copy(
+                        format!("pullautus{thread}.pgw"),
+                        format!("{batchoutfolder}/{laz}.pgw"),
+                    )?;
+                    fs.copy(
+                        format!("pullautus_depr{thread}.png"),
+                        format!("{batchoutfolder}/{laz}_depr.png"),
+                    )?;
+                    fs.copy(
+                        format!("pullautus_depr{thread}.pgw"),
+                        format!("{batchoutfolder}/{laz}_depr.pgw"),
+                    )?;
+                }
+
+                if savetempfiles {
+                    if !contoursonly && !cliffsonly {
+                        let path = format!("temp{thread}/undergrowth.pgw");
+                        let tfw_in = Path::new(&path);
+                        let [tfw0, tfw1, tfw2, tfw3, tfw4, tfw5] = read_world_file(fs, tfw_in)?;
+
+                        let dx = minx - tfw4;
+                        let dy = -maxy + tfw5;
+
+                        let mut pgw_file_out = fs.create(PathBuf::from(&format!(
+                            "{batchoutfolder}/{laz}_undergrowth.pgw"
+                        )))?;
+                        write!(
+                            &mut pgw_file_out,
+                            "{}\r\n{}\r\n{}\r\n{}\r\n{}\r\n{}\r\n",
+                            tfw0,
+                            tfw1,
+                            tfw2,
+                            tfw3,
+                            minx + tfw0 / 2.0,
+                            maxy - tfw0 / 2.0
+                        )?;
+                        drop(pgw_file_out);
+
+                        let mut orig_img_reader = image::ImageReader::new(
+                            fs.open(format!("temp{thread}/undergrowth.png"))?,
+                        );
+                        orig_img_reader.set_format(image::ImageFormat::Png);
+                        orig_img_reader.no_limits();
+                        let orig_img = orig_img_reader.decode()?;
+                        let mut img = RgbaImage::from_pixel(
+                            crop_canvas_dimension(maxx - minx, scalefactor)?,
+                            crop_canvas_dimension(maxy - miny, scalefactor)?,
+                            TRANSPARENT_WHITE_RGBA,
+                        );
+                        image::imageops::overlay(
+                            &mut img,
+                            &orig_img,
+                            (-dx * PX_PER_M / scalefactor) as i64,
+                            (-dy * PX_PER_M / scalefactor) as i64,
+                        );
+
+                        img.write_to(
+                            &mut fs.create(format!("{batchoutfolder}/{laz}_undergrowth.png"))?,
+                            image::ImageFormat::Png,
+                        )?;
+
+                        let mut orig_img_reader = image::ImageReader::new(
+                            fs.open(format!("temp{thread}/vegetation.png"))?,
+                        );
+                        orig_img_reader.set_format(image::ImageFormat::Png);
+                        orig_img_reader.no_limits();
+                        let orig_img = orig_img_reader.decode()?;
+                        let mut img = RgbImage::from_pixel(
+                            checked_image_dimension(maxx - minx + GRID_PIXEL_SIZE_M)?,
+                            checked_image_dimension(maxy - miny + GRID_PIXEL_SIZE_M)?,
+                            WHITE_RGB,
+                        );
+                        image::imageops::overlay(
+                            &mut img,
+                            &orig_img.to_rgb8(),
+                            -dx as i64,
+                            -dy as i64,
+                        );
+
+                        img.write_to(
+                            &mut fs.create(format!("{batchoutfolder}/{laz}_vege.png"))?,
+                            image::ImageFormat::Png,
+                        )?;
+
+                        let mut pgw_file_out =
+                            fs.create(format!("{batchoutfolder}/{laz}_vege.pgw"))?;
+                        write!(
+                            &mut pgw_file_out,
+                            "1.0\r\n0.0\r\n0.0\r\n-1.0\r\n{}\r\n{}\r\n",
+                            minx + GRID_PIXEL_SIZE_M / 2.0,
+                            maxy - GRID_PIXEL_SIZE_M / 2.0
+                        )?;
+
+                        drop(pgw_file_out);
+
+                        if vege_bitmode {
+                            let orig_img =
+                                fs.read_image_png(format!("temp{thread}/vegetation_bit.png"))?;
+                            let mut img = GrayImage::from_pixel(
+                                checked_image_dimension(maxx - minx + GRID_PIXEL_SIZE_M)?,
+                                checked_image_dimension(maxy - miny + GRID_PIXEL_SIZE_M)?,
+                                BLACK_LUMA,
+                            );
+                            image::imageops::overlay(
+                                &mut img,
+                                &orig_img.to_luma8(),
+                                -dx as i64,
+                                -dy as i64,
+                            );
+                            img.write_to(
+                                &mut fs.create(format!("{batchoutfolder}/{laz}_vege_bit.png"))?,
+                                image::ImageFormat::Png,
+                            )?;
+
+                            let orig_img =
+                                fs.read_image_png(format!("temp{thread}/undergrowth_bit.png"))?;
+                            let mut img = GrayImage::from_pixel(
+                                checked_image_dimension(maxx - minx + GRID_PIXEL_SIZE_M)?,
+                                checked_image_dimension(maxy - miny + GRID_PIXEL_SIZE_M)?,
+                                BLACK_LUMA,
+                            );
+                            image::imageops::overlay(
+                                &mut img,
+                                &orig_img.to_luma8(),
+                                -dx as i64,
+                                -dy as i64,
+                            );
+                            img.write_to(
+                                &mut fs.create(format!(
+                                    "{batchoutfolder}/{laz}_undergrowth_bit.png"
+                                ))?,
+                                image::ImageFormat::Png,
+                            )?;
+
+                            fs.copy(
+                                format!("{batchoutfolder}/{laz}_vege.pgw"),
+                                format!("{batchoutfolder}/{laz}_vege_bit.pgw"),
+                            )?;
+
+                            fs.copy(
+                                format!("{batchoutfolder}/{laz}_vege.pgw"),
+                                format!("{batchoutfolder}/{laz}_undergrowth_bit.pgw"),
+                            )?;
+                        }
+                    }
+
+                    let out2_path = PathBuf::from(format!("temp{thread}/out2.dxf.bin"));
+                    if fs.exists(&out2_path) {
+                        crop::polylinebindxfcrop(
+                            fs,
+                            &out2_path,
+                            Path::new(&format!("{batchoutfolder}/{laz}_contours.dxf.bin")),
+                            conf.output_dxf,
+                            minx,
+                            miny,
+                            maxx,
+                            maxy,
+                        )
+                        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                    }
+                    let dxf_files = ["c2g", "c3g", "contours03", "detected", "formlines"];
+                    for dxf_file in dxf_files.iter() {
+                        let dxf_path = PathBuf::from(format!("temp{thread}/{dxf_file}.dxf.bin"));
+                        if fs.exists(&dxf_path) {
+                            crop::polylinebindxfcrop(
+                                fs,
+                                &dxf_path,
+                                Path::new(&format!("{batchoutfolder}/{laz}_{dxf_file}.dxf.bin")),
+                                conf.output_dxf,
+                                minx,
+                                miny,
+                                maxx,
+                                maxy,
+                            )
+                            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                        }
+                    }
+                    let dotknolls_file = PathBuf::from(format!("temp{thread}/dotknolls.dxf.bin"));
+                    if fs.exists(&dotknolls_file) {
+                        crop::pointbindxfcrop(
+                            fs,
+                            &dotknolls_file,
+                            Path::new(&format!("{batchoutfolder}/{laz}_dotknolls.dxf.bin")),
+                            conf.output_dxf,
+                            minx,
+                            miny,
+                            maxx,
+                            maxy,
+                        )
+                        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                    }
+                }
+
+                let basemap_file = PathBuf::from(format!("temp{thread}/basemap.dxf.bin"));
+                if fs.exists(&basemap_file) {
                     crop::polylinebindxfcrop(
                         fs,
-                        &dxf_path,
-                        Path::new(&format!("{batchoutfolder}/{laz}_{dxf_file}.dxf.bin")),
+                        &basemap_file,
+                        Path::new(&format!("{batchoutfolder}/{laz}_basemap.dxf.bin")),
                         conf.output_dxf,
                         minx,
                         miny,
                         maxx,
                         maxy,
                     )
-                    .unwrap();
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
                 }
-            }
-            let dotknolls_file = PathBuf::from(format!("temp{thread}/dotknolls.dxf.bin"));
-            if fs.exists(&dotknolls_file) {
-                crop::pointbindxfcrop(
-                    fs,
-                    &dotknolls_file,
-                    Path::new(&format!("{batchoutfolder}/{laz}_dotknolls.dxf.bin")),
-                    conf.output_dxf,
-                    minx,
-                    miny,
-                    maxx,
-                    maxy,
-                )
-                .unwrap();
+                if savetempfolders {
+                    fs.create_dir_all(format!("temp_{laz}_dir"))?;
+                    for path in fs.list(format!("temp{thread}"))? {
+                        if fs.exists(&path) {
+                            let Some(filename) = path.file_name().and_then(|name| name.to_str())
+                            else {
+                                continue;
+                            };
+                            if vegeonly
+                                && conf.vector_output
+                                && ![
+                                    "vegetation.png",
+                                    "vegetation.pgw",
+                                    "water.txt",
+                                    "scan_year.txt",
+                                ]
+                                .contains(&filename)
+                            {
+                                continue;
+                            }
+                            fs.copy(&path, Path::new(&format!("temp_{laz}_dir/{filename}")))?;
+                        }
+                    }
+                }
+                Ok(())
+            })()
+        }));
+        match tile_result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => worker_error = Some(error),
+            Err(_) => {
+                worker_error = Some(anyhow::anyhow!(
+                    "batch worker panicked while processing tile {tile_name}"
+                ));
             }
         }
+    }
+    match worker_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
 
-        let basemap_file = PathBuf::from(format!("temp{thread}/basemap.dxf.bin"));
-        if fs.exists(&basemap_file) {
-            crop::polylinebindxfcrop(
-                fs,
-                &basemap_file,
-                Path::new(&format!("{batchoutfolder}/{laz}_basemap.dxf.bin")),
-                conf.output_dxf,
-                minx,
-                miny,
-                maxx,
-                maxy,
-            )
-            .unwrap();
+#[cfg(test)]
+mod tests {
+    use super::{checked_image_dimension, parse_xyz_line, read_world_file};
+    use crate::io::fs::{FileSystem, memory::MemoryFileSystem};
+    use crate::io::xyz::XyzRecord;
+    use std::io::Write;
+    use std::path::Path;
+
+    #[test]
+    fn xyz_text_parser_accepts_whitespace_and_optional_fields() {
+        assert_eq!(
+            parse_xyz_line("  10.5\t20.25   3.5  ", 4).unwrap(),
+            Some(XyzRecord {
+                x: 10.5,
+                y: 20.25,
+                z: 3.5,
+                classification: 2,
+                number_of_returns: 0,
+                return_number: 0,
+                ..Default::default()
+            })
+        );
+        assert_eq!(parse_xyz_line("  \t", 5).unwrap(), None);
+    }
+
+    #[test]
+    fn xyz_text_parser_reports_malformed_rows() {
+        for (line, expected) in [
+            ("1 2", "line 7: missing elevation"),
+            ("1 nope 3", "line 7: invalid y coordinate"),
+            (
+                "1 2 NaN",
+                "line 7: coordinates and elevation must be finite",
+            ),
+            (
+                "1 2 3e100",
+                "line 7: coordinates and elevation must be finite",
+            ),
+            ("1 2 3 x", "line 7: invalid classification"),
+        ] {
+            let error = parse_xyz_line(line, 7).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
         }
-        if savetempfolders {
-            fs.create_dir_all(format!("temp_{laz}_dir"))
-                .expect("Could not create output folder");
-            for path in fs.list(format!("temp{thread}")).unwrap() {
-                if fs.exists(&path) {
-                    let filename = path.file_name().unwrap().to_str().unwrap();
-                    fs.copy(&path, Path::new(&format!("temp_{laz}_dir/{filename}")))
-                        .unwrap();
-                }
-            }
+    }
+
+    #[test]
+    fn world_file_reader_requires_six_finite_values() {
+        let fs = MemoryFileSystem::new();
+        let mut file = fs.create("tile.pgw").unwrap();
+        file.write_all(b"1\n0\n0\n-1\n10\n20\n").unwrap();
+        drop(file);
+        assert_eq!(
+            read_world_file(&fs, Path::new("tile.pgw")).unwrap(),
+            [1.0, 0.0, 0.0, -1.0, 10.0, 20.0]
+        );
+
+        for invalid in ["1\n0\n0\n-1\n10\n", "1\n0\n0\n-1\nNaN\n20\n"] {
+            let mut file = fs.create("tile.pgw").unwrap();
+            file.write_all(invalid.as_bytes()).unwrap();
+            drop(file);
+            assert!(read_world_file(&fs, Path::new("tile.pgw")).is_err());
+        }
+    }
+
+    #[test]
+    fn image_dimension_check_rejects_invalid_values() {
+        assert_eq!(checked_image_dimension(10.9).unwrap(), 10);
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY, u32::MAX as f64 + 1.0] {
+            assert!(checked_image_dimension(invalid).is_err());
         }
     }
 }

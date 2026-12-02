@@ -110,6 +110,10 @@ pub struct Config {
 
     pub depressions_color: (u8, u8, u8),
     pub decorate_depressions: bool,
+    /// Also write the map without depressions (`pullautus.png`). Default on.
+    pub render_nodepressions: bool,
+    /// Produce only what the vector tiles need: no PNG maps, the water cells, text DXF of the final layers only.
+    pub vector_output: bool,
 }
 
 pub struct Zone {
@@ -135,11 +139,22 @@ impl Config {
         let conf = Ini::load_from_file(path)?;
 
         let gs = conf.general_section();
+        let parse_float_list = |value: &str, key: &str| {
+            value
+                .split('|')
+                .map(|part| {
+                    part.parse::<f64>()
+                        .map_err(|error| -> Box<dyn std::error::Error> {
+                            format!("invalid value {part:?} in `{key}`: {error}").into()
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()
+        };
 
         // only one can be set at a time
-        let vegeonly: bool = gs.get("vegeonly").unwrap_or("0") == "1";
-        let cliffsonly: bool = gs.get("cliffsonly").unwrap_or("0") == "1";
-        let contoursonly: bool = gs.get("contoursonly").unwrap_or("0") == "1";
+        let vegeonly: bool = parse_bool(gs, "vegeonly", false)?;
+        let cliffsonly: bool = parse_bool(gs, "cliffsonly", false)?;
+        let contoursonly: bool = parse_bool(gs, "contoursonly", false)?;
 
         // clippy complains about this, but we want it like this for understandability
         #[allow(clippy::nonminimal_bool)]
@@ -154,32 +169,99 @@ impl Config {
             );
         }
 
-        fn parse_typed<T: FromStr>(props: &ini::Properties, name: &str, default: T) -> T {
-            props
-                .get(name)
-                .and_then(|s| s.parse::<T>().ok())
-                .unwrap_or(default)
+        fn parse_typed<T: FromStr>(
+            props: &ini::Properties,
+            name: &str,
+            default: T,
+        ) -> Result<T, std::io::Error>
+        where
+            T::Err: std::fmt::Display,
+        {
+            match props.get(name) {
+                Some(value) => value.parse::<T>().map_err(|error| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("invalid value for `{name}`: {error}"),
+                    )
+                }),
+                None => Ok(default),
+            }
         }
 
-        let laz_parallel: bool = gs.get("parallel_laz_decompression").unwrap_or("0") == "1";
-        let output_dxf: bool = gs.get("output_dxf").unwrap_or("0") == "1";
+        fn parse_bool(
+            props: &ini::Properties,
+            name: &str,
+            default: bool,
+        ) -> Result<bool, std::io::Error> {
+            match props.get(name) {
+                None => Ok(default),
+                Some("0") => Ok(false),
+                Some("1") => Ok(true),
+                Some(_) => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("`{name}` must be `0` or `1`"),
+                )),
+            }
+        }
 
-        let pnorthlinesangle: f64 = parse_typed(gs, "northlinesangle", 0.0);
-        let pnorthlineswidth: usize = parse_typed(gs, "northlineswidth", 0);
+        fn parse_rgb(
+            props: &ini::Properties,
+            name: &str,
+            default: (u8, u8, u8),
+        ) -> Result<(u8, u8, u8), std::io::Error> {
+            let Some(value) = props.get(name) else {
+                return Ok(default);
+            };
+            let invalid = || {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("`{name}` must contain three comma-separated values from 0 to 255"),
+                )
+            };
+            let mut components = value.split(',').map(str::trim);
+            let red = components
+                .next()
+                .ok_or_else(invalid)?
+                .parse::<u8>()
+                .map_err(|_| invalid())?;
+            let green = components
+                .next()
+                .ok_or_else(invalid)?
+                .parse::<u8>()
+                .map_err(|_| invalid())?;
+            let blue = components
+                .next()
+                .ok_or_else(invalid)?
+                .parse::<u8>()
+                .map_err(|_| invalid())?;
+            if components.next().is_some() {
+                return Err(invalid());
+            }
+            Ok((red, green, blue))
+        }
 
-        let processes: u64 = gs.get("processes").unwrap().parse::<u64>().unwrap();
+        let laz_parallel: bool = parse_bool(gs, "parallel_laz_decompression", false)?;
+        let output_dxf: bool = parse_bool(gs, "output_dxf", false)?;
+
+        let pnorthlinesangle: f64 = parse_typed(gs, "northlinesangle", 0.0)?;
+        let pnorthlineswidth: usize = parse_typed(gs, "northlineswidth", 0)?;
+
+        let processes: u64 = parse_typed(gs, "processes", 2)?;
         let experimental_use_in_memory_fs: bool =
-            gs.get("experimental_use_in_memory_fs").unwrap_or("0") == "1";
+            parse_bool(gs, "experimental_use_in_memory_fs", false)?;
 
         let lazfolder = gs.get("lazfolder").unwrap_or("").to_string();
         let batchoutfolder = gs.get("batchoutfolder").unwrap_or("").to_string();
-        let savetempfiles: bool = gs.get("savetempfiles").unwrap() == "1";
-        let savetempfolders: bool = gs.get("savetempfolders").unwrap() == "1";
+        let savetempfiles: bool = parse_bool(gs, "savetempfiles", false)?;
+        let savetempfolders: bool = parse_bool(gs, "savetempfolders", false)?;
 
-        let scalefactor: f64 = parse_typed(gs, "scalefactor", 1.0);
-        let vege_bitmode: bool = gs.get("vege_bitmode").unwrap_or("0") == "1";
-        let zoff = parse_typed(gs, "zoffset", 0.0);
-        let mut thinfactor: f64 = parse_typed(gs, "thinfactor", 1.0);
+        let scalefactor: f64 = parse_typed(gs, "scalefactor", 1.0)?;
+        if !scalefactor.is_finite() || scalefactor <= 0.0 {
+            return Err("`scalefactor` must be finite and positive".into());
+        }
+        let vege_bitmode: bool = parse_bool(gs, "vege_bitmode", false)?;
+        let zoff = parse_typed(gs, "zoffset", 0.0)?;
+        let mut thinfactor: f64 = parse_typed(gs, "thinfactor", 1.0)?;
         if !(0.0..=1.0).contains(&thinfactor) {
             return Err(format!(
                 "Value {thinfactor} of `thinfactor` is outside the allowed range of 0.0 to 1.0"
@@ -190,17 +272,20 @@ impl Config {
             thinfactor = 1.0;
         }
 
-        let skipknolldetection = gs.get("skipknolldetection").unwrap_or("0") == "1";
-        let vegemode: bool = gs.get("vegemode").unwrap_or("0") == "1";
+        let skipknolldetection = parse_bool(gs, "skipknolldetection", false)?;
+        let vegemode: bool = parse_bool(gs, "vegemode", false)?;
         if vegemode {
             return Err("vegemode=1 not implemented, use perl version"
                 .to_string()
                 .into());
         }
 
-        let mut xfactor: f64 = parse_typed(gs, "coordxfactor", 1.0);
-        let mut yfactor: f64 = parse_typed(gs, "coordyfactor", 1.0);
-        let mut zfactor: f64 = parse_typed(gs, "coordzfactor", 1.0);
+        let mut xfactor: f64 = parse_typed(gs, "coordxfactor", 1.0)?;
+        let mut yfactor: f64 = parse_typed(gs, "coordyfactor", 1.0)?;
+        let mut zfactor: f64 = parse_typed(gs, "coordzfactor", 1.0)?;
+        if !xfactor.is_finite() || !yfactor.is_finite() || !zfactor.is_finite() {
+            return Err("`coordxfactor`, `coordyfactor` and `coordzfactor` must be finite".into());
+        }
         if xfactor == 0.0 {
             xfactor = 1.0;
         }
@@ -211,35 +296,38 @@ impl Config {
             zfactor = 1.0;
         }
 
-        let contour_interval: f64 = parse_typed(gs, "contour_interval", 5.0);
+        let contour_interval: f64 = parse_typed(gs, "contour_interval", 5.0)?;
+        if !contour_interval.is_finite() || contour_interval <= 0.0 {
+            return Err("`contour_interval` must be finite and positive".into());
+        }
 
-        let basemapcontours: f64 = parse_typed(gs, "basemapinterval", 0.0);
+        let basemapcontours: f64 = parse_typed(gs, "basemapinterval", 0.0)?;
 
-        let detectbuildings: bool = gs.get("detectbuildings").unwrap_or("0") == "1";
+        let detectbuildings: bool = parse_bool(gs, "detectbuildings", false)?;
 
-        let water_class = parse_typed(gs, "waterclass", 9);
+        let water_class = parse_typed(gs, "waterclass", 9)?;
 
-        let inidotknolls: f64 = parse_typed(gs, "knolls", 0.8);
-        let smoothing: f64 = parse_typed(gs, "smoothing", 1.0);
-        let curviness: f64 = parse_typed(gs, "curviness", 1.0);
-        let indexcontours: f64 = parse_typed(gs, "indexcontours", 12.5);
-        let formline: f64 = parse_typed(gs, "formline", 2.0);
+        let inidotknolls: f64 = parse_typed(gs, "knolls", 0.8)?;
+        let smoothing: f64 = parse_typed(gs, "smoothing", 1.0)?;
+        let curviness: f64 = parse_typed(gs, "curviness", 1.0)?;
+        let indexcontours: f64 = parse_typed(gs, "indexcontours", 12.5)?;
+        let formline: f64 = parse_typed(gs, "formline", 2.0)?;
 
-        let depression_length: usize = parse_typed(gs, "depression_length", 181);
+        let depression_length: usize = parse_typed(gs, "depression_length", 181)?;
 
         // cliffs
-        let c1_limit: f64 = parse_typed(gs, "cliff1", 1.0);
-        let c2_limit: f64 = parse_typed(gs, "cliff2", 1.0);
-        let cliff_thin: f64 = parse_typed(gs, "cliffthin", 1.0);
+        let c1_limit: f64 = parse_typed(gs, "cliff1", 1.0)?;
+        let c2_limit: f64 = parse_typed(gs, "cliff2", 1.0)?;
+        let cliff_thin: f64 = parse_typed(gs, "cliffthin", 1.0)?;
         if !(0.0..=1.0).contains(&cliff_thin) {
             return Err(format!(
                 "Value {cliff_thin} of `cliffthin` is outside the allowed range of 0.0 to 1.0"
             )
             .into());
         }
-        let steep_factor: f64 = parse_typed(gs, "cliffsteepfactor", 0.33);
-        let flat_place: f64 = parse_typed(gs, "cliffflatplace", 6.6);
-        let no_small_ciffs: f64 = parse_typed(gs, "cliffnosmallciffs", 0.0);
+        let steep_factor: f64 = parse_typed(gs, "cliffsteepfactor", 0.33)?;
+        let flat_place: f64 = parse_typed(gs, "cliffflatplace", 6.6)?;
+        let no_small_ciffs: f64 = parse_typed(gs, "cliffnosmallciffs", 0.0)?;
 
         // vegetation
 
@@ -251,13 +339,15 @@ impl Config {
                 break;
             }
 
-            let mut parts = zone.split('|');
-
+            let values = parse_float_list(zone, &format!("zone{i}"))?;
+            if values.len() != 4 {
+                return Err(format!("`zone{i}` must contain four values separated by `|`").into());
+            }
             zones.push(Zone {
-                low: parts.next().unwrap().parse::<f64>().unwrap(),
-                high: parts.next().unwrap().parse::<f64>().unwrap(),
-                roof: parts.next().unwrap().parse::<f64>().unwrap(),
-                factor: parts.next().unwrap().parse::<f64>().unwrap(),
+                low: values[0],
+                high: values[1],
+                roof: values[2],
+                factor: values[3],
             });
             i += 1;
         }
@@ -269,13 +359,14 @@ impl Config {
                 if last_threshold.is_empty() {
                     break;
                 }
-                // parse the threshold values
-                let mut parts = last_threshold.split('|');
-                let v0: f64 = parts.next().unwrap().parse::<f64>().unwrap();
-                let v1: f64 = parts.next().unwrap().parse::<f64>().unwrap();
-                let v2: f64 = parts.next().unwrap().parse::<f64>().unwrap();
-
-                thresholds.push((v0, v1, v2));
+                let values = parse_float_list(last_threshold, &format!("thresold{i}"))?;
+                if values.len() != 3 {
+                    return Err(format!(
+                        "`thresold{i}` must contain three values separated by `|`"
+                    )
+                    .into());
+                }
+                thresholds.push((values[0], values[1], values[2]));
                 i += 1;
             }
             thresholds
@@ -283,47 +374,40 @@ impl Config {
 
         let greenshades = gs
             .get("greenshades")
-            .unwrap_or("")
-            .split('|')
-            .map(|v| v.parse::<f64>().unwrap())
-            .collect::<Vec<f64>>();
-        let yellowheight: f64 = parse_typed(gs, "yellowheight", 0.9);
-        let yellowthreshold: f64 = parse_typed(gs, "yellowthresold", 0.9);
-        let greenground: f64 = parse_typed(gs, "greenground", 0.9);
-        let pointvolumefactor: f64 = parse_typed(gs, "pointvolumefactor", 0.1);
-        let pointvolumeexponent: f64 = parse_typed(gs, "pointvolumeexponent", 1.0);
-        let greenhigh: f64 = parse_typed(gs, "greenhigh", 2.0);
-        let topweight: f64 = parse_typed(gs, "topweight", 0.8);
-        let greentone: f64 = parse_typed(gs, "lightgreentone", 200.0);
-        let vegezoffset: f64 = parse_typed(gs, "vegezoffset", 0.0);
-        let uglimit: f64 = parse_typed(gs, "undergrowth", 0.35);
-        let uglimit2: f64 = parse_typed(gs, "undergrowth2", 0.56);
-        let addition: i32 = parse_typed(gs, "greendotsize", 0);
-        let firstandlastreturnasground = parse_typed(gs, "firstandlastreturnasground", 1);
-        let firstandlastfactor = parse_typed(gs, "firstandlastreturnfactor", 0.0);
-        let lastfactor = parse_typed(gs, "lastreturnfactor", 0.0);
+            .filter(|value| !value.is_empty())
+            .map(|value| parse_float_list(value, "greenshades"))
+            .transpose()?
+            .unwrap_or_default();
+        let yellowheight: f64 = parse_typed(gs, "yellowheight", 0.9)?;
+        let yellowthreshold: f64 = parse_typed(gs, "yellowthresold", 0.9)?;
+        let greenground: f64 = parse_typed(gs, "greenground", 0.9)?;
+        let pointvolumefactor: f64 = parse_typed(gs, "pointvolumefactor", 0.1)?;
+        let pointvolumeexponent: f64 = parse_typed(gs, "pointvolumeexponent", 1.0)?;
+        let greenhigh: f64 = parse_typed(gs, "greenhigh", 2.0)?;
+        let topweight: f64 = parse_typed(gs, "topweight", 0.8)?;
+        let greentone: f64 = parse_typed(gs, "lightgreentone", 200.0)?;
+        let vegezoffset: f64 = parse_typed(gs, "vegezoffset", 0.0)?;
+        let uglimit: f64 = parse_typed(gs, "undergrowth", 0.35)?;
+        let uglimit2: f64 = parse_typed(gs, "undergrowth2", 0.56)?;
+        let addition: i32 = parse_typed(gs, "greendotsize", 0)?;
+        let firstandlastreturnasground = parse_typed(gs, "firstandlastreturnasground", 1)?;
+        let firstandlastfactor = parse_typed(gs, "firstandlastreturnfactor", 0.0)?;
+        let lastfactor = parse_typed(gs, "lastreturnfactor", 0.0)?;
 
-        let yellowfirstlast = parse_typed(gs, "yellowfirstlast", 1);
-        let vegethin: u32 = parse_typed(gs, "vegethin", 0);
+        let yellowfirstlast = parse_typed(gs, "yellowfirstlast", 1)?;
+        let vegethin: u32 = parse_typed(gs, "vegethin", 0)?;
 
-        let greendetectsize: f64 = parse_typed(gs, "greendetectsize", 3.0);
-        let proceed_yellows: bool = gs.get("yellow_smoothing").unwrap_or("0") == "1";
-        let med: u32 = parse_typed(gs, "medianboxsize", 0);
-        let med2: u32 = parse_typed(gs, "medianboxsize2", 0);
-        let medyellow: u32 = parse_typed(gs, "yellowmedianboxsize", 0);
-        let water = parse_typed(gs, "waterclass", 0);
-        let buildings = parse_typed(gs, "buildingsclass", 0);
-        let waterele = parse_typed(gs, "waterelevation", -999999.0);
+        let greendetectsize: f64 = parse_typed(gs, "greendetectsize", 3.0)?;
+        let proceed_yellows: bool = parse_bool(gs, "yellow_smoothing", false)?;
+        let med: u32 = parse_typed(gs, "medianboxsize", 0)?;
+        let med2: u32 = parse_typed(gs, "medianboxsize2", 0)?;
+        let medyellow: u32 = parse_typed(gs, "yellowmedianboxsize", 0)?;
+        let water = parse_typed(gs, "waterclass", 0)?;
+        let buildings = parse_typed(gs, "buildingsclass", 0)?;
+        let waterele = parse_typed(gs, "waterelevation", -999999.0)?;
 
         // render
-        let buildingcolor: (u8, u8, u8) = {
-            let mut split = gs.get("buildingcolor").unwrap_or("0,0,0").split(',');
-            (
-                split.next().unwrap_or("0").parse::<u8>().unwrap_or(0),
-                split.next().unwrap_or("0").parse::<u8>().unwrap_or(0),
-                split.next().unwrap_or("0").parse::<u8>().unwrap_or(0),
-            )
-        };
+        let buildingcolor = parse_rgb(gs, "buildingcolor", (0, 0, 0))?;
 
         let vectorconf = gs.get("vectorconf").unwrap_or("").into();
         let mtkskiplayers: Vec<String> = gs
@@ -333,31 +417,22 @@ impl Config {
             .map(Into::into)
             .collect();
 
-        let cliffdebug: bool = gs.get("cliffdebug").unwrap_or("0") == "1";
+        let cliffdebug: bool = parse_bool(gs, "cliffdebug", false)?;
 
-        let formlinesteepness: f64 = parse_typed(gs, "formlinesteepness", 0.37);
-        let formlineaddition: f64 = parse_typed(gs, "formlineaddition", 13.0);
-        let dashlength: f64 = parse_typed(gs, "dashlength", 60.0);
-        let gaplength: f64 = parse_typed(gs, "gaplength", 12.0);
-        let minimumgap: u32 = parse_typed(gs, "minimumgap", 30);
-        let label_depressions: bool = gs.get("label_formlines_depressions").unwrap_or("0") == "1";
-        let remove_touching_contours: bool =
-            gs.get("remove_touching_contours").unwrap_or("0") == "1";
+        let formlinesteepness: f64 = parse_typed(gs, "formlinesteepness", 0.37)?;
+        let formlineaddition: f64 = parse_typed(gs, "formlineaddition", 13.0)?;
+        let dashlength: f64 = parse_typed(gs, "dashlength", 60.0)?;
+        let gaplength: f64 = parse_typed(gs, "gaplength", 12.0)?;
+        let minimumgap: u32 = parse_typed(gs, "minimumgap", 30)?;
+        let label_depressions: bool = parse_bool(gs, "label_formlines_depressions", false)?;
+        let remove_touching_contours: bool = parse_bool(gs, "remove_touching_contours", false)?;
 
-        let depressions_color: (u8, u8, u8) = {
-            let mut split = gs
-                .get("depressions_color")
-                .unwrap_or("200,0,200")
-                .split(',');
-            (
-                split.next().unwrap_or("0").parse::<u8>().unwrap_or(0),
-                split.next().unwrap_or("0").parse::<u8>().unwrap_or(0),
-                split.next().unwrap_or("0").parse::<u8>().unwrap_or(0),
-            )
-        };
-        let decorate_depressions = gs.get("decorate_depressions").unwrap_or("0") == "1";
+        let depressions_color = parse_rgb(gs, "depressions_color", (200, 0, 200))?;
+        let decorate_depressions = parse_bool(gs, "decorate_depressions", false)?;
+        let render_nodepressions = parse_bool(gs, "render_nodepressions", true)?;
+        let vector_output = parse_bool(gs, "vector_output", false)?;
 
-        let batch = gs.get("batch").unwrap() == "1";
+        let batch = parse_bool(gs, "batch", false)?;
         if batch && processes == 0 {
             return Err(
                 "Value of `processes` cannot be zero if parameter `batch` is 1"
@@ -446,6 +521,8 @@ impl Config {
             remove_touching_contours,
             depressions_color,
             decorate_depressions,
+            render_nodepressions,
+            vector_output,
         })
     }
 }
@@ -460,5 +537,104 @@ mod test {
     fn should_load_config_template_successfully() {
         Config::from_file(Path::new("pullauta.default.ini"))
             .expect("Could not load and parse the default config template");
+    }
+
+    #[test]
+    fn malformed_config_values_return_config_errors() {
+        let template = std::fs::read_to_string("pullauta.default.ini").unwrap();
+        for (key, value) in [
+            ("zone1", "1|broken|3|4"),
+            ("thresold1", "1|2"),
+            ("greenshades", "0.1|broken"),
+            ("processes", "two"),
+            ("scalefactor", "invalid"),
+            ("scalefactor", "NaN"),
+            ("contour_interval", "0"),
+            ("coordxfactor", "inf"),
+            ("batch", "yes"),
+            ("vegeonly", "true"),
+        ] {
+            let original = template
+                .lines()
+                .find(|line| {
+                    line.split_once('=')
+                        .is_some_and(|(name, _)| name.trim() == key)
+                })
+                .unwrap();
+            let malformed = template.replacen(original, &format!("{key}={value}"), 1);
+            let path = std::env::temp_dir().join(format!(
+                "pullauta_invalid_config_{key}_{}.ini",
+                std::process::id()
+            ));
+            std::fs::write(&path, malformed).unwrap();
+
+            let error = match Config::from_file(&path) {
+                Ok(_) => panic!("invalid `{key}` was accepted"),
+                Err(error) => error,
+            };
+            assert!(error.to_string().contains(key), "{error}");
+
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn malformed_rgb_colors_return_config_errors() {
+        let template = std::fs::read_to_string("pullauta.default.ini").unwrap();
+        for (key, value) in [
+            ("buildingcolor", "10,broken,30"),
+            ("buildingcolor", "10,20"),
+            ("depressions_color", "10,20,300"),
+            ("depressions_color", "10,20,30,40"),
+        ] {
+            let original = template
+                .lines()
+                .find(|line| {
+                    line.split_once('=')
+                        .is_some_and(|(name, _)| name.trim() == key)
+                })
+                .unwrap();
+            let malformed = template.replacen(original, &format!("{key}={value}"), 1);
+            let path = std::env::temp_dir().join(format!(
+                "pullauta_invalid_color_{key}_{}.ini",
+                std::process::id()
+            ));
+            std::fs::write(&path, malformed).unwrap();
+
+            let error = match Config::from_file(&path) {
+                Ok(_) => panic!("invalid `{key}` was accepted"),
+                Err(error) => error,
+            };
+            assert!(error.to_string().contains(key), "{error}");
+
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn omitted_optional_general_settings_use_their_defaults() {
+        let template = std::fs::read_to_string("pullauta.default.ini").unwrap();
+        let config_text = template
+            .lines()
+            .filter(|line| {
+                !["processes", "savetempfiles", "savetempfolders", "batch"]
+                    .iter()
+                    .any(|key| line.starts_with(&format!("{key}=")))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let path = std::env::temp_dir().join(format!(
+            "pullauta_missing_settings_{}.ini",
+            std::process::id()
+        ));
+        std::fs::write(&path, config_text).unwrap();
+
+        let config = Config::from_file(&path).unwrap();
+        assert_eq!(config.processes, 2);
+        assert!(!config.savetempfiles);
+        assert!(!config.savetempfolders);
+        assert!(!config.batch);
+
+        std::fs::remove_file(path).unwrap();
     }
 }

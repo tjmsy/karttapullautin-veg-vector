@@ -118,6 +118,43 @@ impl Plan {
         &self.files_to_process
     }
 
+    /// Keep all LAS/LAZ sources available for extraction, but produce only the requested sheets.
+    pub(crate) fn retain_targets(&mut self, names: &[&str]) -> anyhow::Result<()> {
+        anyhow::ensure!(!names.is_empty(), "batch target list is empty");
+        let mut targets = HashSet::default();
+        for name in names {
+            anyhow::ensure!(targets.insert(*name), "duplicate batch target: {name}");
+        }
+        let mut outputs = HashSet::default();
+        let mut selected = HashSet::default();
+        for (index, input) in self.input_files.iter().enumerate() {
+            anyhow::ensure!(
+                outputs.insert(input.output_path.to_string_lossy().to_lowercase()),
+                "LAS/LAZ inputs share an output name: {}",
+                input.output_path.display()
+            );
+            if let Some(name) = input.path.file_name().and_then(|name| name.to_str())
+                && targets.remove(name)
+            {
+                selected.insert(InputFileIndex(index));
+            }
+        }
+        anyhow::ensure!(
+            targets.is_empty(),
+            "batch targets not found in LAS/LAZ input: {}",
+            names
+                .iter()
+                .copied()
+                .filter(|name| targets.contains(name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        self.files_to_process
+            .retain(|index| selected.contains(index));
+        self.mapping.retain(|index, _| selected.contains(index));
+        Ok(())
+    }
+
     pub fn naive_planner(&self) -> Box<dyn Planner> {
         Box::new(NaivePlanner::new(self.mapping.clone()))
     }
@@ -256,43 +293,24 @@ impl ExtractOncePlanner {
 }
 impl Planner for ExtractOncePlanner {
     fn next_operation(&mut self) -> Option<Vec<Operation>> {
-        // take the file with lowest number of dependencies (or just the first one if there are multiple)
-        let (&i, deps) = self.mapping.iter().min_by_key(|(_, deps)| deps.len())?;
-
-        // // TODO: we could sort by fewest amount of total points to process as well...
-        // let n_points_total = mapping
-        //     .iter()
-        //     .map(|(i, deps)| {
-        //         headers[*i].n_points as u64
-        //             + deps
-        //                 .iter()
-        //                 .map(|i| headers[*i].n_points as u64)
-        //                 .sum::<u64>()
-        //     })
-        //     .collect::<Vec<_>>();
-        //
-        // println!("n_points_total: {n_points_total:?}");
-        //
-        // let Some((i, _)) = n_points_total
-        //     .iter()
-        //     .enumerate()
-        //     .min_by_key(|(_, count)| **count)
-        // else {
-        //     warn!("Could not find lowest n_points file");
-        //     break;
-        // };
+        // Point-count weighting could improve this heuristic, but needs representative runtime measurements.
+        // For now, take the file with the fewest dependencies.
+        let i = self
+            .mapping
+            .iter()
+            .min_by_key(|(_, deps)| deps.len())
+            .map(|(&i, _)| i)?;
+        let deps = self.mapping.remove(&i)?;
 
         // mapping is tile -> who should extract to _me_ for me to be able to process
 
         // construct operations to perform:
         let mut ops = Vec::new();
 
-        // clone to avoid borrowing issues
-        let deps = deps.clone();
-
         // first extract all our dependencies to the ones that depend on them (including the tile itself)
         for dep in deps {
-            let mut to = Vec::new();
+            // The selected tile was removed from the map, but it also needs each dependency.
+            let mut to = vec![i];
 
             // we need to extract from dep to everyone that depends on dep
             for (j, tile) in self.mapping.iter_mut() {
@@ -306,13 +324,7 @@ impl Planner for ExtractOncePlanner {
             ops.push(Operation::Extract { from: dep, to });
         }
 
-        assert!(
-            self.mapping.get(&i).unwrap().is_empty(),
-            "All dependencies should have been processed by now"
-        );
-
         // now we can process the tile
-        self.mapping.remove(&i);
         ops.push(Operation::Process { tile: i });
 
         Some(ops)
@@ -419,6 +431,41 @@ mod tests {
         let ops1 = summarize_operations(NaivePlanner::new(mapping.clone()));
         let ops2 = summarize_operations(ExtractOncePlanner::new(mapping));
         assert_eq!(ops1, ops2);
+    }
+
+    #[test]
+    fn target_selection_keeps_extraction_from_unselected_neighbours() {
+        let input_files = ["target", "context"]
+            .into_iter()
+            .map(|name| InputFile {
+                path: PathBuf::from(format!("input/{name}.las")),
+                output_path: PathBuf::from(format!("output/{name}.png")),
+                staging_path: PathBuf::from(format!("staging/{name}.xyz.bin")),
+                header: Header {
+                    bounds: Rect::new(0.0, 0.0, 1.0, 1.0),
+                    n_points: 1,
+                },
+            })
+            .collect();
+        let mut plan = Plan {
+            input_files,
+            files_to_process: vec![InputFileIndex(0), InputFileIndex(1)],
+            mapping: convert(HashMap::from_iter([
+                (0, HashSet::from_iter([1])),
+                (1, HashSet::from_iter([0])),
+            ])),
+        };
+        assert!(plan.retain_targets(&["missing.las"]).is_err());
+        plan.retain_targets(&["target.las"]).unwrap();
+        assert_eq!(plan.files_to_process(), &[InputFileIndex(0)]);
+        let ops = summarize_operations(ExtractOncePlanner::new(plan.mapping));
+        assert_eq!(
+            ops.extract_counts,
+            HashMap::from_iter([
+                ((InputFileIndex(0), InputFileIndex(0)), 1),
+                ((InputFileIndex(1), InputFileIndex(0)), 1),
+            ])
+        );
     }
 
     #[test]

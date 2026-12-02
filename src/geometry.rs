@@ -87,24 +87,148 @@ impl IntoIterator for Points {
     }
 }
 
-/// A collection polylines with associated classification.
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+/// A collection of line vertices stored contiguously, with the end of each line.
+/// Its serialized representation remains a list of point lists for BinaryDxf compatibility.
+#[derive(Debug, Clone)]
+struct FlatLineList<P> {
+    points: Vec<P>,
+    ends: Vec<usize>,
+}
+
+impl<P> Default for FlatLineList<P> {
+    fn default() -> Self {
+        Self {
+            points: Vec::new(),
+            ends: Vec::new(),
+        }
+    }
+}
+
+impl<P> FlatLineList<P> {
+    fn with_capacity(lines: usize) -> Self {
+        Self {
+            points: Vec::new(),
+            ends: Vec::with_capacity(lines),
+        }
+    }
+
+    fn push(&mut self, mut line: Vec<P>) {
+        self.points.append(&mut line);
+        self.ends.push(self.points.len());
+    }
+
+    fn pop(&mut self) {
+        self.ends.pop();
+        self.points.truncate(self.ends.last().copied().unwrap_or(0));
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &[P]> {
+        self.ends.iter().enumerate().map(|(index, &end)| {
+            let start = index
+                .checked_sub(1)
+                .map_or(0, |previous| self.ends[previous]);
+            &self.points[start..end]
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.ends.len()
+    }
+}
+
+impl<P: serde::Serialize> serde::Serialize for FlatLineList<P> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+
+        let mut lines = serializer.serialize_seq(Some(self.ends.len()))?;
+        let mut start = 0;
+        for &end in &self.ends {
+            lines.serialize_element(&self.points[start..end])?;
+            start = end;
+        }
+        lines.end()
+    }
+}
+
+struct FlatLineSeed<'a, P> {
+    points: &'a mut Vec<P>,
+}
+
+impl<'de, P: serde::Deserialize<'de>> serde::de::DeserializeSeed<'de> for FlatLineSeed<'_, P> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        struct LineVisitor<'a, P>(&'a mut Vec<P>);
+
+        impl<'de, P: serde::Deserialize<'de>> serde::de::Visitor<'de> for LineVisitor<'_, P> {
+            type Value = ();
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a sequence of line vertices")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while let Some(point) = seq.next_element()? {
+                    self.0.push(point);
+                }
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_seq(LineVisitor(self.points))
+    }
+}
+
+impl<'de, P: serde::Deserialize<'de>> serde::Deserialize<'de> for FlatLineList<P> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct LinesVisitor<P>(std::marker::PhantomData<P>);
+
+        impl<'de, P: serde::Deserialize<'de>> serde::de::Visitor<'de> for LinesVisitor<P> {
+            type Value = FlatLineList<P>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a sequence of polylines")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut lines = FlatLineList::default();
+                while seq
+                    .next_element_seed(FlatLineSeed {
+                        points: &mut lines.points,
+                    })?
+                    .is_some()
+                {
+                    lines.ends.push(lines.points.len());
+                }
+                Ok(lines)
+            }
+        }
+
+        deserializer.deserialize_seq(LinesVisitor(std::marker::PhantomData))
+    }
+}
+
+/// A collection of polylines with associated classification.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Polylines<P, C> {
-    polylines: Vec<Vec<P>>, // TODO: flatten to single vector?
+    polylines: FlatLineList<P>,
     classification: Vec<C>,
 }
 
 impl<P, C> Polylines<P, C> {
     pub fn new() -> Self {
         Self {
-            polylines: Vec::new(),
+            polylines: FlatLineList::default(),
             classification: Vec::new(),
         }
     }
 
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            polylines: Vec::with_capacity(capacity),
+            polylines: FlatLineList::with_capacity(capacity),
             classification: Vec::with_capacity(capacity),
         }
     }
@@ -119,7 +243,7 @@ impl<P, C> Polylines<P, C> {
         self.classification.pop();
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&Vec<P>, &C)> {
+    pub fn iter(&self) -> impl Iterator<Item = (&[P], &C)> {
         self.polylines.iter().zip(self.classification.iter())
     }
 
@@ -127,17 +251,108 @@ impl<P, C> Polylines<P, C> {
     pub fn len(&self) -> usize {
         self.polylines.len()
     }
+
+    /// Consume this collection into its contiguous points, line end offsets, and classifications.
+    pub fn into_parts(self) -> (Vec<P>, Vec<usize>, Vec<C>) {
+        (
+            self.polylines.points,
+            self.polylines.ends,
+            self.classification,
+        )
+    }
+
+    /// Keep matching lines while compacting their vertices in place.
+    pub fn retain_lines(mut self, mut keep: impl FnMut(&C) -> bool) -> Self {
+        let old_ends = std::mem::take(&mut self.polylines.ends);
+        let line_count = old_ends.len().min(self.classification.len());
+        let old_ends = &old_ends[..line_count];
+        self.classification.truncate(line_count);
+        self.polylines
+            .points
+            .truncate(old_ends.last().copied().unwrap_or(0));
+        let mut keep_lines = Vec::with_capacity(old_ends.len());
+        let mut output_ends = Vec::new();
+        let mut output_classes = Vec::new();
+        let mut line_start = 0;
+
+        for (line_end, class) in old_ends.iter().copied().zip(self.classification) {
+            let line_len = line_end - line_start;
+            let retain = keep(&class);
+            keep_lines.push(retain);
+            if retain {
+                output_ends.push(output_ends.last().copied().unwrap_or(0) + line_len);
+                output_classes.push(class);
+            }
+            line_start = line_end;
+        }
+
+        let mut point_index = 0;
+        let mut line_index = 0;
+        self.polylines.points.retain(|_| {
+            while point_index >= old_ends[line_index] {
+                line_index += 1;
+            }
+            let retain = keep_lines[line_index];
+            point_index += 1;
+            retain
+        });
+
+        Self {
+            polylines: FlatLineList {
+                points: self.polylines.points,
+                ends: output_ends,
+            },
+            classification: output_classes,
+        }
+    }
+}
+
+impl<P, C> Default for Polylines<P, C> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl<P, C> IntoIterator for Polylines<P, C> {
     type Item = (Vec<P>, C);
 
-    type IntoIter = std::iter::Zip<std::vec::IntoIter<Vec<P>>, std::vec::IntoIter<C>>;
+    type IntoIter = PolylinesIntoIter<P, C>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.polylines.into_iter().zip(self.classification)
+        PolylinesIntoIter {
+            points: self.polylines.points.into_iter(),
+            ends: self.polylines.ends.into_iter(),
+            classification: self.classification.into_iter(),
+            start: 0,
+        }
     }
 }
+
+pub struct PolylinesIntoIter<P, C> {
+    points: std::vec::IntoIter<P>,
+    ends: std::vec::IntoIter<usize>,
+    classification: std::vec::IntoIter<C>,
+    start: usize,
+}
+
+impl<P, C> Iterator for PolylinesIntoIter<P, C> {
+    type Item = (Vec<P>, C);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let end = self.ends.next()?;
+        let mut line = Vec::with_capacity(end - self.start);
+        line.extend(self.points.by_ref().take(end - self.start));
+        self.start = end;
+        Some((line, self.classification.next()?))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.ends.len().min(self.classification.len());
+        (remaining, Some(remaining))
+    }
+}
+
+impl<P, C> ExactSizeIterator for PolylinesIntoIter<P, C> {}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum Geometry {
@@ -260,9 +475,7 @@ impl BinaryDxf {
                     }
                 }
                 Geometry::Polylines2(polylines) => {
-                    for (polyline, class) in
-                        polylines.polylines.iter().zip(&polylines.classification)
-                    {
+                    for (polyline, class) in polylines.iter() {
                         let layer = class.to_layer();
                         write!(writer, "POLYLINE\r\n 66\r\n1\r\n  8\r\n{layer}\r\n  0\r\n")?;
 
@@ -277,9 +490,7 @@ impl BinaryDxf {
                     }
                 }
                 Geometry::Polylines3(polylines) => {
-                    for (polyline, (class, height)) in
-                        polylines.polylines.iter().zip(&polylines.classification)
-                    {
+                    for (polyline, (class, height)) in polylines.iter() {
                         let layer = class.to_layer();
 
                         write!(
@@ -423,6 +634,7 @@ impl Classification {
 
 #[cfg(test)]
 mod tests {
+    use super::{Point2, Polylines};
 
     #[test]
     fn test_classification_size_is_single_byte() {
@@ -431,5 +643,78 @@ mod tests {
             1,
             "Classification should be a single byte"
         );
+    }
+
+    #[test]
+    fn flat_polylines_preserve_the_binary_dxf_wire_layout() {
+        #[derive(serde::Serialize)]
+        struct LegacyPolylines {
+            polylines: Vec<Vec<Point2>>,
+            classification: Vec<u8>,
+        }
+
+        let source = vec![
+            Vec::new(),
+            vec![Point2::new(1.0, 2.0), Point2::new(3.0, 4.0)],
+            Vec::new(),
+        ];
+        let classes = vec![7, 8, 9];
+        let legacy = LegacyPolylines {
+            polylines: source.clone(),
+            classification: classes.clone(),
+        };
+        let mut flat = Polylines::with_capacity(source.len());
+        for (line, class) in source.into_iter().zip(classes) {
+            flat.push(line, class);
+        }
+
+        let mut old_bytes = Vec::new();
+        crate::util::write_object(&mut old_bytes, &legacy).unwrap();
+        let mut new_bytes = Vec::new();
+        crate::util::write_object(&mut new_bytes, &flat).unwrap();
+        assert_eq!(new_bytes, old_bytes);
+
+        let restored: Polylines<Point2, u8> =
+            crate::util::read_object(std::io::Cursor::new(old_bytes)).unwrap();
+        let lines: Vec<_> = restored
+            .iter()
+            .map(|(line, class)| (line.len(), *class))
+            .collect();
+        assert_eq!(lines, [(0, 7), (2, 8), (0, 9)]);
+    }
+
+    #[test]
+    fn popping_a_flat_polyline_removes_only_its_vertices_and_class() {
+        let mut lines = Polylines::new();
+        lines.push(vec![Point2::new(1.0, 2.0)], 7);
+        lines.push(vec![Point2::new(3.0, 4.0), Point2::new(5.0, 6.0)], 8);
+        lines.pop();
+
+        assert_eq!(
+            lines
+                .iter()
+                .map(|(line, class)| (line.len(), *class))
+                .collect::<Vec<_>>(),
+            [(1, 7)]
+        );
+    }
+
+    #[test]
+    fn retaining_flat_polylines_keeps_empty_lines_and_compacts_points() {
+        let mut lines = Polylines::new();
+        lines.push(Vec::<Point2>::new(), 7);
+        lines.push(vec![Point2::new(1.0, 2.0)], 8);
+        lines.push(Vec::<Point2>::new(), 9);
+        lines.push(vec![Point2::new(3.0, 4.0)], 10);
+
+        let retained = lines.retain_lines(|class| *class != 8);
+        assert_eq!(
+            retained
+                .iter()
+                .map(|(line, class)| (line.len(), *class))
+                .collect::<Vec<_>>(),
+            [(0, 7), (0, 9), (1, 10)]
+        );
+        assert_eq!(retained.polylines.points, [Point2::new(3.0, 4.0)]);
     }
 }

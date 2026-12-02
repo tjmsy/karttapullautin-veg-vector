@@ -1,4 +1,4 @@
-use image::{RgbImage, Rgba, RgbaImage};
+use image::{RgbImage, RgbaImage};
 use log::info;
 use rustc_hash::FxHashMap as HashMap;
 use std::error::Error;
@@ -6,12 +6,80 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::config::Config;
-use crate::geometry::{BinaryDxf, Classification, Geometry, Point3, Points, Polylines};
+use crate::constants::{FIXED_POINT_SCALE, SMOOTHING_EPSILON};
+use crate::geometry::{
+    BinaryDxf, Bounds, Classification, Geometry, Point2, Point3, Points, Polylines,
+};
 use crate::io::bytes::FromToBytes;
 use crate::io::fs::FileSystem;
 use crate::io::heightmap::HeightMap;
 use crate::vec2d::Vec2D;
 use image::buffer::ConvertBuffer;
+
+fn png_dimensions(fs: &impl FileSystem, path: impl AsRef<Path>) -> image::ImageResult<(u32, u32)> {
+    let file = fs.open(path).map_err(image::ImageError::IoError)?;
+    let mut reader = image::ImageReader::new(file);
+    reader.set_format(image::ImageFormat::Png);
+    reader.no_limits();
+    reader.into_dimensions()
+}
+
+struct MergeImage {
+    image: PathBuf,
+    resolution: f64,
+    x: f64,
+    y: f64,
+    width: u32,
+    height: u32,
+}
+
+fn read_world_file(fs: &impl FileSystem, path: &Path) -> Result<(f64, f64, f64), Box<dyn Error>> {
+    let data = fs.read_to_string(path)?;
+    let values: Vec<f64> = data
+        .split_whitespace()
+        .map(str::parse)
+        .collect::<Result<_, _>>()?;
+    let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
+    if values.len() != 6 || !values.iter().all(|v| v.is_finite()) {
+        return Err(invalid("world file must contain six finite values").into());
+    }
+    if values[0] <= 0.0 || values[3] != -values[0] || values[1] != 0.0 || values[2] != 0.0 {
+        return Err(invalid("rotated or non-north-up images cannot be merged").into());
+    }
+    Ok((values[0], values[4], values[5]))
+}
+
+fn include_bounds(bounds: &mut Option<Bounds>, next: &Bounds) {
+    if let Some(bounds) = bounds {
+        bounds.xmin = bounds.xmin.min(next.xmin);
+        bounds.xmax = bounds.xmax.max(next.xmax);
+        bounds.ymin = bounds.ymin.min(next.ymin);
+        bounds.ymax = bounds.ymax.max(next.ymax);
+    } else {
+        *bounds = Some(next.clone());
+    }
+}
+
+fn nonempty_polyline_coordinates(
+    lines: Polylines<Point2, Classification>,
+) -> Vec<(Vec<f64>, Vec<f64>)> {
+    let (points, ends, _) = lines.into_parts();
+    let mut coordinates = Vec::with_capacity(ends.len());
+    let mut start = 0;
+    for end in ends {
+        if end > start {
+            let mut x = Vec::with_capacity(end - start);
+            let mut y = Vec::with_capacity(end - start);
+            for point in &points[start..end] {
+                x.push(point.x);
+                y.push(point.y);
+            }
+            coordinates.push((x, y));
+        }
+        start = end;
+    }
+    coordinates
+}
 
 fn merge_png(
     fs: &impl FileSystem,
@@ -20,108 +88,118 @@ fn merge_png(
     outfilename: &str,
     scale: f64,
 ) -> Result<(), Box<dyn Error>> {
-    let batchoutfolder = &config.batchoutfolder;
-
-    let mut xmin = f64::MAX;
-    let mut ymin = f64::MAX;
-    let mut xmax = f64::MIN;
-    let mut ymax = f64::MIN;
-    let mut min_res = f64::MAX;
-    for png in png_files.iter() {
-        let filename = png.as_path().file_name().unwrap().to_str().unwrap();
-        let full_filename = format!("{batchoutfolder}/{filename}");
-        let img = fs
-            .read_image_png(&full_filename)
-            .expect("Opening image failed");
-
-        let width = img.width() as f64;
-        let height = img.height() as f64;
-        let pgw = full_filename.replace(".png", ".pgw");
-        let input = Path::new(&pgw);
-        if fs.exists(input) {
-            let data = fs.read_to_string(input).expect("Can not read input file");
-            let d: Vec<&str> = data.split('\n').collect();
-            let res = d[0].trim().parse::<f64>().unwrap();
-            let tfw4 = d[4].trim().parse::<f64>().unwrap();
-            let tfw5 = d[5].trim().parse::<f64>().unwrap();
-
-            if res < min_res {
-                min_res = res
-            }
-            if tfw4 < xmin {
-                xmin = tfw4;
-            }
-            if (tfw4 + width * res) > xmax {
-                xmax = tfw4 + width * res;
-            }
-            if tfw5 > ymax {
-                ymax = tfw5;
-            }
-            if (tfw5 - height * res) < ymin {
-                ymin = tfw5 - height * res;
-            }
-        }
+    if !(scale.is_finite() && scale > 0.0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "merge scale must be finite and positive",
+        )
+        .into());
     }
-    let mut im = RgbaImage::from_pixel(
-        ((xmax - xmin) / min_res / scale) as u32,
-        ((ymax - ymin) / min_res / scale) as u32,
-        Rgba([255, 255, 255, 0]),
-    );
-    for png in png_files.iter() {
-        let filename = png.as_path().file_name().unwrap().to_str().unwrap();
-        let png = format!("{batchoutfolder}/{filename}");
-        let pgw = png.replace(".png", ".pgw");
-        let png = Path::new(&png);
-        let pgw = Path::new(&pgw);
-        let filesize = fs.file_size(png).unwrap();
-        if fs.exists(png) && fs.exists(pgw) && filesize > 0 {
-            let img = fs.read_image_png(png).expect("Opening image failed");
-            let width = img.width() as f64;
-            let height = img.height() as f64;
-
-            let data = fs.read_to_string(pgw).expect("Can not read input file");
-            let d: Vec<&str> = data.split('\n').collect();
-
-            let res = d[0].trim().parse::<f64>().unwrap();
-            let tfw4 = d[4].trim().parse::<f64>().unwrap();
-            let tfw5 = d[5].trim().parse::<f64>().unwrap();
-
-            let img2 = image::imageops::thumbnail(
-                &img,
-                (res / min_res / scale * width + 0.5) as u32,
-                (res / min_res / scale * height + 0.5) as u32,
-            );
-
-            image::imageops::overlay(
-                &mut im,
-                &img2,
-                ((tfw4 - xmin) / min_res / scale) as i64,
-                ((ymax - tfw5) / min_res / scale) as i64,
-            );
+    let batchoutfolder = &config.batchoutfolder;
+    let mut sources = Vec::with_capacity(png_files.len());
+    for path in png_files {
+        let Some(filename) = path.file_name() else {
+            continue;
+        };
+        let Some(filename) = filename.to_str() else {
+            continue;
+        };
+        let image = Path::new(batchoutfolder).join(filename);
+        let world = image.with_extension("pgw");
+        if !fs.exists(&world) {
+            continue;
         }
+        let (resolution, x, y) = read_world_file(fs, &world)?;
+        let (width, height) = png_dimensions(fs, &image)?;
+        sources.push(MergeImage {
+            image,
+            resolution,
+            x,
+            y,
+            width,
+            height,
+        });
+    }
+    if sources.is_empty() {
+        info!("No georeferenced PNG files found to merge");
+        return Ok(());
+    }
+
+    let min_res = sources
+        .iter()
+        .map(|s| s.resolution)
+        .fold(f64::INFINITY, f64::min);
+    let (xmin, ymin, xmax, ymax) = sources.iter().fold(
+        (
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ),
+        |(xmin, ymin, xmax, ymax), source| {
+            let x2 = source.x + f64::from(source.width) * source.resolution;
+            let y2 = source.y - f64::from(source.height) * source.resolution;
+            (
+                xmin.min(source.x),
+                ymin.min(y2),
+                xmax.max(x2),
+                ymax.max(source.y),
+            )
+        },
+    );
+    let dimensions = |extent: f64| -> Result<u32, Box<dyn Error>> {
+        let value = extent / min_res / scale;
+        if !(value.is_finite() && value > 0.0 && value <= f64::from(u32::MAX)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "merged image dimensions exceed the supported range",
+            )
+            .into());
+        }
+        Ok((value as u32).max(1))
+    };
+    let (width, height) = (dimensions(xmax - xmin)?, dimensions(ymax - ymin)?);
+    let byte_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| std::io::Error::other("merged image dimensions overflow"))?;
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(byte_len)?;
+    pixels.resize(byte_len, 255);
+    for alpha in pixels.iter_mut().skip(3).step_by(4) {
+        *alpha = 0;
+    }
+    let mut im = RgbaImage::from_raw(width, height, pixels)
+        .ok_or_else(|| std::io::Error::other("could not allocate merged image"))?;
+    for source in &sources {
+        let img = fs.read_image_png(&source.image)?;
+        let thumbnail_width = (f64::from(source.width) * source.resolution / min_res / scale + 0.5)
+            .floor()
+            .max(1.0) as u32;
+        let thumbnail_height = (f64::from(source.height) * source.resolution / min_res / scale
+            + 0.5)
+            .floor()
+            .max(1.0) as u32;
+        let img2 = image::imageops::thumbnail(&img, thumbnail_width, thumbnail_height);
+        image::imageops::overlay(
+            &mut im,
+            &img2,
+            ((source.x - xmin) / min_res / scale) as i64,
+            ((ymax - source.y) / min_res / scale) as i64,
+        );
     }
 
     let im_rgb8: RgbImage = im.convert();
-    im_rgb8
-        .write_to(
-            &mut fs
-                .create(format!("{outfilename}.jpg"))
-                .expect("could not save output jpg"),
-            image::ImageFormat::Jpeg,
-        )
-        .expect("could not save output jpg");
-
+    im_rgb8.write_to(
+        &mut fs.create(format!("{outfilename}.jpg"))?,
+        image::ImageFormat::Jpeg,
+    )?;
     im.write_to(
-        &mut fs
-            .create(format!("{outfilename}.png"))
-            .expect("could not save output png"),
+        &mut fs.create(format!("{outfilename}.png"))?,
         image::ImageFormat::Png,
-    )
-    .expect("could not save output Png");
+    )?;
 
-    let mut tfw_file = fs
-        .create(format!("{outfilename}.pgw"))
-        .expect("Unable to create file");
+    let mut tfw_file = fs.create(format!("{outfilename}.pgw"))?;
     write!(
         &mut tfw_file,
         "{}\r\n0\r\n0\r\n{}\r\n{}\r\n{}\r\n",
@@ -129,14 +207,12 @@ fn merge_png(
         -min_res * scale,
         xmin,
         ymax
-    )
-    .expect("Could not write to file");
+    )?;
     drop(tfw_file);
     fs.copy(
         Path::new(&format!("{outfilename}.pgw")),
         Path::new(&format!("{outfilename}.jgw")),
-    )
-    .expect("Could not copy file");
+    )?;
     Ok(())
 }
 
@@ -149,8 +225,10 @@ pub fn pngmergevege(
     let batchoutfolder = &config.batchoutfolder;
 
     let mut png_files: Vec<PathBuf> = Vec::new();
-    for path in fs.list(batchoutfolder).unwrap() {
-        let filename = path.file_name().unwrap().to_str().unwrap();
+    for path in fs.list(batchoutfolder)? {
+        let Some(filename) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
         if filename.ends_with("_vege.png")
             || (include_undergrowth && filename.ends_with("_undergrowth.png"))
         {
@@ -168,8 +246,7 @@ pub fn pngmergevege(
         "merged_vege"
     };
 
-    merge_png(fs, config, png_files, output_name, scale).unwrap();
-    Ok(())
+    merge_png(fs, config, png_files, output_name, scale)
 }
 
 pub fn pngmerge(
@@ -181,8 +258,10 @@ pub fn pngmerge(
     let batchoutfolder = &config.batchoutfolder;
 
     let mut png_files: Vec<PathBuf> = Vec::new();
-    for path in fs.list(batchoutfolder).unwrap() {
-        let filename = path.file_name().unwrap().to_str().unwrap();
+    for path in fs.list(batchoutfolder)? {
+        let Some(filename) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
         if filename.ends_with(".png")
             && !filename.ends_with("_undergrowth.png")
             && !filename.ends_with("_undergrowth_bit.png")
@@ -203,8 +282,7 @@ pub fn pngmerge(
     if depr {
         outfilename = "merged_depr";
     }
-    merge_png(fs, config, png_files, outfilename, scale).unwrap();
-    Ok(())
+    merge_png(fs, config, png_files, outfilename, scale)
 }
 
 pub fn bindxfmerge(fs: &impl FileSystem, config: &Config) -> anyhow::Result<()> {
@@ -226,9 +304,11 @@ pub fn bindxfmerge(fs: &impl FileSystem, config: &Config) -> anyhow::Result<()> 
     // a list of files for each suffix
     let mut dxf_files: Vec<Vec<PathBuf>> = vec![Vec::new(); suffixes_to_merge.len()];
 
-    for path in fs.list(batchoutfolder).unwrap() {
+    for path in fs.list(batchoutfolder)? {
         if let Some(filename) = path.file_name() {
-            let filename = filename.to_str().unwrap();
+            let Some(filename) = filename.to_str() else {
+                continue;
+            };
 
             // check if this file matches any of the suffiexes we expect
             for (i, suffix) in suffixes_to_merge.iter().enumerate() {
@@ -244,9 +324,7 @@ pub fn bindxfmerge(fs: &impl FileSystem, config: &Config) -> anyhow::Result<()> 
         return Ok(());
     }
 
-    // For now (originally) we always use the bounds of the first file loaded for all the generated
-    // files. TODO: use the actual new bounds from the loaded files instead.
-    let mut first_file_bounds = None;
+    let mut all_file_bounds = None;
 
     let mut all_geometries = Vec::<Geometry>::new();
     for (suffix, files) in suffixes_to_merge.iter().zip(dxf_files) {
@@ -260,14 +338,12 @@ pub fn bindxfmerge(fs: &impl FileSystem, config: &Config) -> anyhow::Result<()> 
         let output_file = PathBuf::from(format!("merged_{suffix}.dxf.bin"));
 
         let mut geometries: Vec<Geometry> = Vec::with_capacity(files.len());
+        let mut suffix_bounds = None;
 
         for file in files {
             let loaded = BinaryDxf::from_reader(&mut fs.open(&file)?)?;
-
-            // we always use the bounds of the first loaded file
-            if first_file_bounds.is_none() {
-                first_file_bounds = Some(loaded.bounds().clone());
-            }
+            include_bounds(&mut suffix_bounds, loaded.bounds());
+            include_bounds(&mut all_file_bounds, loaded.bounds());
 
             let geometry = loaded.take_geometry();
 
@@ -289,23 +365,11 @@ pub fn bindxfmerge(fs: &impl FileSystem, config: &Config) -> anyhow::Result<()> 
                             filtered_points.into()
                         }
                         Geometry::Polylines2(polylines) => {
-                            let mut filtered_lines = Polylines::with_capacity(polylines.len());
-                            for (l, c) in polylines.into_iter() {
-                                if !c.is_intermed() {
-                                    filtered_lines.push(l, c);
-                                }
-                            }
-                            filtered_lines.into()
+                            polylines.retain_lines(|class| !class.is_intermed()).into()
                         }
-                        Geometry::Polylines3(polylines) => {
-                            let mut filtered_lines = Polylines::with_capacity(polylines.len());
-                            for (l, c) in polylines.into_iter() {
-                                if !c.0.is_intermed() {
-                                    filtered_lines.push(l, c);
-                                }
-                            }
-                            filtered_lines.into()
-                        }
+                        Geometry::Polylines3(polylines) => polylines
+                            .retain_lines(|(class, _)| !class.is_intermed())
+                            .into(),
                     };
 
                     all_geometries.push(filtered_geo);
@@ -317,9 +381,9 @@ pub fn bindxfmerge(fs: &impl FileSystem, config: &Config) -> anyhow::Result<()> 
 
         // write output file
         let output = BinaryDxf::new(
-            first_file_bounds
+            suffix_bounds
                 .clone()
-                .expect("this should be set since we load at least one file"),
+                .ok_or_else(|| anyhow::anyhow!("no bounds found for merged suffix {suffix}"))?,
             geometries,
         );
         output.to_writer(&mut fs.create(&output_file)?)?;
@@ -331,7 +395,7 @@ pub fn bindxfmerge(fs: &impl FileSystem, config: &Config) -> anyhow::Result<()> 
     }
 
     // output all geometries to a single file
-    if let Some(all_bounds) = first_file_bounds {
+    if let Some(all_bounds) = all_file_bounds {
         let out_merged = BinaryDxf::new(all_bounds, all_geometries);
         out_merged.to_writer(&mut fs.create("merged.dxf.bin")?)?;
 
@@ -528,23 +592,25 @@ pub fn smoothjoin(
 
     // read the binary input
     let input = tmpfolder.join("out.dxf.bin");
-    let input_dxf =
-        BinaryDxf::from_reader(&mut fs.open(input)?).expect("Unable to read out.dxf.bin");
+    let input_dxf = BinaryDxf::from_reader(&mut fs.open(input)?)?;
 
     let input_bounds = input_dxf.bounds().clone(); // store the bounds for usage in the output
-    let Geometry::Polylines2(input_lines) = input_dxf.take_geometry().swap_remove(0) else {
+    let Some(first_geometry) = input_dxf.take_geometry().into_iter().next() else {
+        return Err(anyhow::anyhow!("out.dxf.bin contains no geometry").into());
+    };
+    let Geometry::Polylines2(input_lines) = first_geometry else {
         return Err(anyhow::anyhow!("out.dxf.bin does not contain polylines").into());
     };
 
     let mut out2_lines = Polylines::<Point3, (Classification, f64)>::new();
 
     let depr_output = tmpfolder.join("depressions.txt");
-    let mut depr_fp = fs.create(depr_output).expect("Unable to create file");
+    let mut depr_fp = fs.create(depr_output)?;
 
     let mut dotknolls = Vec::new();
 
     let knollhead_output = tmpfolder.join("knollheads.txt");
-    let mut knollhead_fp = fs.create(knollhead_output).expect("Unable to create file");
+    let mut knollhead_fp = fs.create(knollhead_output)?;
 
     // Internal type used to index into the hashmaps and vectors.
     // Since using f64 coordinates directly has problems with rounding (and do not impl Eq and
@@ -559,32 +625,26 @@ pub fn smoothjoin(
     impl Key {
         fn new(x: f64, y: f64) -> Self {
             Key {
-                x: (x * 1000.0) as i64,
-                y: (y * 1000.0) as i64,
+                x: (x * FIXED_POINT_SCALE) as i64,
+                y: (y * FIXED_POINT_SCALE) as i64,
             }
         }
     }
 
     let mut heads1: HashMap<Key, usize> = HashMap::default();
     let mut heads2: HashMap<Key, usize> = HashMap::default();
-    let mut heads = Vec::<Key>::with_capacity(input_lines.len());
-    let mut tails = Vec::<Key>::with_capacity(input_lines.len());
-    let mut el_x = Vec::<Vec<f64>>::with_capacity(input_lines.len());
-    let mut el_y = Vec::<Vec<f64>>::with_capacity(input_lines.len());
-
-    for (j, (line, _c)) in input_lines.iter().enumerate() {
-        let first = line.first().unwrap();
-        let last = line.last().unwrap();
-
-        let head = Key::new(first.x, first.y);
-        let tail = Key::new(last.x, last.y);
-
+    let lines = nonempty_polyline_coordinates(input_lines);
+    let mut heads = Vec::<Key>::with_capacity(lines.len());
+    let mut tails = Vec::<Key>::with_capacity(lines.len());
+    let mut el_x = Vec::<Vec<f64>>::with_capacity(lines.len());
+    let mut el_y = Vec::<Vec<f64>>::with_capacity(lines.len());
+    for (j, (x, y)) in lines.into_iter().enumerate() {
+        let head = Key::new(x[0], y[0]);
+        let tail = Key::new(x[x.len() - 1], y[y.len() - 1]);
         heads.push(head);
         tails.push(tail);
-
-        // TODO: this is not very efficient (collecting all x and y separately into Vecs), but it means the logic further down can stay the same
-        el_x.push(line.iter().map(|p| p.x).collect::<Vec<_>>());
-        el_y.push(line.iter().map(|p| p.y).collect::<Vec<_>>());
+        el_x.push(x);
+        el_y.push(y);
 
         if *heads1.get(&head).unwrap_or(&0) == 0 {
             heads1.insert(head, j);
@@ -597,8 +657,9 @@ pub fn smoothjoin(
             heads2.insert(tail, j);
         }
     }
+    let line_count = heads.len();
 
-    for l in 0..input_lines.len() {
+    for l in 0..line_count {
         let mut to_join = 0;
         if !el_x[l].is_empty() {
             let mut end_loop = false;
@@ -628,49 +689,49 @@ pub fn smoothjoin(
                     if tails[l] == heads[to_join] {
                         heads2.insert(tails[l], 0);
                         heads1.insert(tails[l], 0);
-                        let mut to_append = el_x[to_join].to_vec();
+                        let mut to_append = std::mem::take(&mut el_x[to_join]);
                         el_x[l].append(&mut to_append);
-                        let mut to_append = el_y[to_join].to_vec();
+                        let mut to_append = std::mem::take(&mut el_y[to_join]);
                         el_y[l].append(&mut to_append);
                         tails[l] = tails[to_join];
-                        el_x[to_join].clear();
                     } else if tails[l] == tails[to_join] {
                         heads2.insert(tails[l], 0);
                         heads1.insert(tails[l], 0);
-                        let mut to_append = el_x[to_join].to_vec();
+                        let mut to_append = std::mem::take(&mut el_x[to_join]);
                         to_append.reverse();
                         el_x[l].append(&mut to_append);
-                        let mut to_append = el_y[to_join].to_vec();
+                        let mut to_append = std::mem::take(&mut el_y[to_join]);
                         to_append.reverse();
                         el_y[l].append(&mut to_append);
                         tails[l] = heads[to_join];
-                        el_x[to_join].clear();
                     } else if heads[l] == tails[to_join] {
                         heads2.insert(heads[l], 0);
                         heads1.insert(heads[l], 0);
-                        let to_append = el_x[to_join].to_vec();
-                        el_x[l].splice(0..0, to_append);
-                        let to_append = el_y[to_join].to_vec();
-                        el_y[l].splice(0..0, to_append);
+                        let mut prefix = std::mem::take(&mut el_x[to_join]);
+                        prefix.append(&mut el_x[l]);
+                        el_x[l] = prefix;
+                        let mut prefix = std::mem::take(&mut el_y[to_join]);
+                        prefix.append(&mut el_y[l]);
+                        el_y[l] = prefix;
                         heads[l] = heads[to_join];
-                        el_x[to_join].clear();
                     } else if heads[l] == heads[to_join] {
                         heads2.insert(heads[l], 0);
                         heads1.insert(heads[l], 0);
-                        let mut to_append = el_x[to_join].to_vec();
-                        to_append.reverse();
-                        el_x[l].splice(0..0, to_append);
-                        let mut to_append = el_y[to_join].to_vec();
-                        to_append.reverse();
-                        el_y[l].splice(0..0, to_append);
+                        let mut prefix = std::mem::take(&mut el_x[to_join]);
+                        prefix.reverse();
+                        prefix.append(&mut el_x[l]);
+                        el_x[l] = prefix;
+                        let mut prefix = std::mem::take(&mut el_y[to_join]);
+                        prefix.reverse();
+                        prefix.append(&mut el_y[l]);
+                        el_y[l] = prefix;
                         heads[l] = tails[to_join];
-                        el_x[to_join].clear();
                     }
                 }
             }
         }
     }
-    for l in 0..input_lines.len() {
+    for l in 0..line_count {
         let mut el_x_len = el_x[l].len();
         if el_x_len > 0 {
             let mut skip = false;
@@ -776,13 +837,11 @@ pub fn smoothjoin(
                 depression = 1;
                 if (h_center < h && hit % 2 == 1) || (h_center > h && hit % 2 != 1) {
                     depression = -1;
-                    write!(&mut depr_fp, "{},{}", el_x[l][0], el_y[l][0])
-                        .expect("Unable to write file");
+                    write!(&mut depr_fp, "{},{}", el_x[l][0], el_y[l][0])?;
                     for k in 1..el_x[l].len() {
-                        write!(&mut depr_fp, "|{},{}", el_x[l][k], el_y[l][k])
-                            .expect("Unable to write file");
+                        write!(&mut depr_fp, "|{},{}", el_x[l][k], el_y[l][k])?;
                     }
-                    writeln!(&mut depr_fp).expect("Unable to write file");
+                    writeln!(&mut depr_fp)?;
                 }
                 if !skip {
                     // Check if knoll is distinct enough
@@ -849,8 +908,7 @@ pub fn smoothjoin(
 
             if !skip {
                 // not skipped, lets save first coordinate pair for later form line knoll PIP analysis
-                write!(&mut knollhead_fp, "{} {}\r\n", el_x[l][0], el_y[l][0])
-                    .expect("Unable to write to file");
+                write!(&mut knollhead_fp, "{} {}\r\n", el_x[l][0], el_y[l][0])?;
                 // adaptive generalization
                 if el_x_len > 101 {
                     let mut newx: Vec<f64> = vec![];
@@ -914,17 +972,25 @@ pub fn smoothjoin(
                 let mut xa: Vec<f64> = vec![f64::NAN; el_x_len];
                 let mut ya: Vec<f64> = vec![f64::NAN; el_x_len];
                 for k in 1..(el_x_len - 1) {
-                    xa[k] = (el_x[l][k - 1] + el_x[l][k] / (0.01 + smoothing) + el_x[l][k + 1])
-                        / (2.0 + 1.0 / (0.01 + smoothing));
-                    ya[k] = (el_y[l][k - 1] + el_y[l][k] / (0.01 + smoothing) + el_y[l][k + 1])
-                        / (2.0 + 1.0 / (0.01 + smoothing));
+                    xa[k] = (el_x[l][k - 1]
+                        + el_x[l][k] / (SMOOTHING_EPSILON + smoothing)
+                        + el_x[l][k + 1])
+                        / (2.0 + 1.0 / (SMOOTHING_EPSILON + smoothing));
+                    ya[k] = (el_y[l][k - 1]
+                        + el_y[l][k] / (SMOOTHING_EPSILON + smoothing)
+                        + el_y[l][k + 1])
+                        / (2.0 + 1.0 / (SMOOTHING_EPSILON + smoothing));
                 }
 
                 if el_x[l].first() == el_x[l].last() && el_y[l].first() == el_y[l].last() {
-                    let vx = (el_x[l][1] + el_x[l][0] / (0.01 + smoothing) + el_x[l][el_x_len - 2])
-                        / (2.0 + 1.0 / (0.01 + smoothing));
-                    let vy = (el_y[l][1] + el_y[l][0] / (0.01 + smoothing) + el_y[l][el_x_len - 2])
-                        / (2.0 + 1.0 / (0.01 + smoothing));
+                    let vx = (el_x[l][1]
+                        + el_x[l][0] / (SMOOTHING_EPSILON + smoothing)
+                        + el_x[l][el_x_len - 2])
+                        / (2.0 + 1.0 / (SMOOTHING_EPSILON + smoothing));
+                    let vy = (el_y[l][1]
+                        + el_y[l][0] / (SMOOTHING_EPSILON + smoothing)
+                        + el_y[l][el_x_len - 2])
+                        / (2.0 + 1.0 / (SMOOTHING_EPSILON + smoothing));
                     xa[0] = vx;
                     ya[0] = vy;
                     xa[el_x_len - 1] = vx;
@@ -936,16 +1002,16 @@ pub fn smoothjoin(
                     ya[el_x_len - 1] = el_y[l][el_x_len - 1];
                 }
                 for k in 1..(el_x_len - 1) {
-                    el_x[l][k] = (xa[k - 1] + xa[k] / (0.01 + smoothing) + xa[k + 1])
-                        / (2.0 + 1.0 / (0.01 + smoothing));
-                    el_y[l][k] = (ya[k - 1] + ya[k] / (0.01 + smoothing) + ya[k + 1])
-                        / (2.0 + 1.0 / (0.01 + smoothing));
+                    el_x[l][k] = (xa[k - 1] + xa[k] / (SMOOTHING_EPSILON + smoothing) + xa[k + 1])
+                        / (2.0 + 1.0 / (SMOOTHING_EPSILON + smoothing));
+                    el_y[l][k] = (ya[k - 1] + ya[k] / (SMOOTHING_EPSILON + smoothing) + ya[k + 1])
+                        / (2.0 + 1.0 / (SMOOTHING_EPSILON + smoothing));
                 }
                 if xa.first() == xa.last() && ya.first() == ya.last() {
-                    let vx = (xa[1] + xa[0] / (0.01 + smoothing) + xa[el_x_len - 2])
-                        / (2.0 + 1.0 / (0.01 + smoothing));
-                    let vy = (ya[1] + ya[0] / (0.01 + smoothing) + ya[el_x_len - 2])
-                        / (2.0 + 1.0 / (0.01 + smoothing));
+                    let vx = (xa[1] + xa[0] / (SMOOTHING_EPSILON + smoothing) + xa[el_x_len - 2])
+                        / (2.0 + 1.0 / (SMOOTHING_EPSILON + smoothing));
+                    let vy = (ya[1] + ya[0] / (SMOOTHING_EPSILON + smoothing) + ya[el_x_len - 2])
+                        / (2.0 + 1.0 / (SMOOTHING_EPSILON + smoothing));
                     el_x[l][0] = vx;
                     el_y[l][0] = vy;
                     el_x[l][el_x_len - 1] = vx;
@@ -958,17 +1024,25 @@ pub fn smoothjoin(
                 }
 
                 for k in 1..(el_x_len - 1) {
-                    xa[k] = (el_x[l][k - 1] + el_x[l][k] / (0.01 + smoothing) + el_x[l][k + 1])
-                        / (2.0 + 1.0 / (0.01 + smoothing));
-                    ya[k] = (el_y[l][k - 1] + el_y[l][k] / (0.01 + smoothing) + el_y[l][k + 1])
-                        / (2.0 + 1.0 / (0.01 + smoothing));
+                    xa[k] = (el_x[l][k - 1]
+                        + el_x[l][k] / (SMOOTHING_EPSILON + smoothing)
+                        + el_x[l][k + 1])
+                        / (2.0 + 1.0 / (SMOOTHING_EPSILON + smoothing));
+                    ya[k] = (el_y[l][k - 1]
+                        + el_y[l][k] / (SMOOTHING_EPSILON + smoothing)
+                        + el_y[l][k + 1])
+                        / (2.0 + 1.0 / (SMOOTHING_EPSILON + smoothing));
                 }
 
                 if el_x[l].first() == el_x[l].last() && el_y[l].first() == el_y[l].last() {
-                    let vx = (el_x[l][1] + el_x[l][0] / (0.01 + smoothing) + el_x[l][el_x_len - 2])
-                        / (2.0 + 1.0 / (0.01 + smoothing));
-                    let vy = (el_y[l][1] + el_y[l][0] / (0.01 + smoothing) + el_y[l][el_x_len - 2])
-                        / (2.0 + 1.0 / (0.01 + smoothing));
+                    let vx = (el_x[l][1]
+                        + el_x[l][0] / (SMOOTHING_EPSILON + smoothing)
+                        + el_x[l][el_x_len - 2])
+                        / (2.0 + 1.0 / (SMOOTHING_EPSILON + smoothing));
+                    let vy = (el_y[l][1]
+                        + el_y[l][0] / (SMOOTHING_EPSILON + smoothing)
+                        + el_y[l][el_x_len - 2])
+                        / (2.0 + 1.0 / (SMOOTHING_EPSILON + smoothing));
                     xa[0] = vx;
                     ya[0] = vy;
                     xa[el_x_len - 1] = vx;
@@ -1081,7 +1155,7 @@ pub fn smoothjoin(
     let out2_dxf = BinaryDxf::new(input_bounds, vec![out2_lines.into()]);
 
     let output = tmpfolder.join("out2.dxf.bin");
-    let mut fp = fs.create(output).expect("Unable to create file");
+    let mut fp = fs.create(output)?;
     out2_dxf.to_writer(&mut fp)?;
 
     if config.output_dxf {
@@ -1096,6 +1170,88 @@ pub fn smoothjoin(
 mod tests {
     use super::Classification;
     use super::decorate_depression;
+    use super::include_bounds;
+    use super::nonempty_polyline_coordinates;
+    use super::png_dimensions;
+    use super::read_world_file;
+    use crate::geometry::{Bounds, Point2, Polylines};
+    use crate::io::fs::{FileSystem, memory::MemoryFileSystem};
+    use std::io::{Cursor, Write};
+    use std::path::Path;
+
+    #[test]
+    fn png_dimensions_reads_the_header_without_decoding_pixels() {
+        let fs = MemoryFileSystem::new();
+        let image = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            7,
+            5,
+            image::Rgba([10, 20, 30, 255]),
+        ));
+        let mut encoded = Cursor::new(Vec::new());
+        image
+            .write_to(&mut encoded, image::ImageFormat::Png)
+            .unwrap();
+        let mut file = fs.create("tile.png").unwrap();
+        file.write_all(encoded.get_ref()).unwrap();
+        drop(file);
+
+        assert_eq!(png_dimensions(&fs, "tile.png").unwrap(), (7, 5));
+    }
+
+    #[test]
+    fn merge_world_file_requires_finite_north_up_pixels() {
+        let fs = MemoryFileSystem::new();
+        let mut file = fs.create("tile.pgw").unwrap();
+        file.write_all(b"2\n0\n0\n-2\n100\n200\n").unwrap();
+        drop(file);
+        assert_eq!(
+            read_world_file(&fs, Path::new("tile.pgw")).unwrap(),
+            (2.0, 100.0, 200.0)
+        );
+
+        for invalid in [
+            "2\n0.1\n0\n-2\n100\n200\n",
+            "2\n0\n0\n-1\n100\n200\n",
+            "2\n0\n0\n-2\nNaN\n200\n",
+            "2\n0\n0\n-2\n100\n",
+        ] {
+            let mut file = fs.create("tile.pgw").unwrap();
+            file.write_all(invalid.as_bytes()).unwrap();
+            drop(file);
+            assert!(read_world_file(&fs, Path::new("tile.pgw")).is_err());
+        }
+    }
+
+    #[test]
+    fn empty_polylines_are_removed_without_shifting_coordinates() {
+        let mut lines = Polylines::<Point2, Classification>::new();
+        lines.push(Vec::new(), Classification::Contour);
+        lines.push(
+            vec![Point2::new(1.0, 2.0), Point2::new(3.0, 4.0)],
+            Classification::Contour,
+        );
+        lines.push(Vec::new(), Classification::Contour);
+        lines.push(vec![Point2::new(5.0, 6.0)], Classification::Contour);
+
+        assert_eq!(
+            nonempty_polyline_coordinates(lines),
+            [(vec![1.0, 3.0], vec![2.0, 4.0]), (vec![5.0], vec![6.0])]
+        );
+    }
+
+    #[test]
+    fn merged_bounds_cover_every_input_file() {
+        let mut bounds = None;
+        include_bounds(&mut bounds, &Bounds::new(10.0, 20.0, 30.0, 40.0));
+        include_bounds(&mut bounds, &Bounds::new(-5.0, 12.0, 35.0, 60.0));
+        let bounds = bounds.unwrap();
+
+        assert_eq!(bounds.xmin, -5.0);
+        assert_eq!(bounds.xmax, 20.0);
+        assert_eq!(bounds.ymin, 30.0);
+        assert_eq!(bounds.ymax, 60.0);
+    }
+
     // A closed ring approximating a circle of the given ground radius, in metres.
     fn ring(radius: f64) -> (Vec<f64>, Vec<f64>) {
         let (mut x, mut y) = (Vec::new(), Vec::new());

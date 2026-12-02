@@ -1,43 +1,15 @@
-# The "Map Machine" ***(Karttapullautin)***
-## What it this?
+# ***Karttapullautin***
+## What is this?
 
-The rust-lang source code of the map generator application that go through the alias ***pullauta*** which is available as binary executable for Linux, Mac and Windows (find attachment in each releases).
-
-## What is ***pullauta***?
-
-***pullauta*** is an application designed to generate highly accurate maps out of LiDAR data input files that supports many file formats, namely LAS, LAZ, and XYZ files. It uses advanced algorithms for filtering, classification, and feature extraction, ensuring that users can generate highly accurate maps with ease.
+Karttapullautin is an application used to generate ISOM accurate maps out of LiDAR data. It can ingest files in the LAS, LAZ, and XYZ file formats, and output maps as raster images and vector files. It runs on a computer through the command line tool named ***pullauta*** and is distributed as a compiled binary executable for Linux, Mac and Windows.
 
 ## Download ***pullauta*** 
 
 Download the latest binary for your platform (Linux, Mac or Windows) from https://github.com/karttapullautin/karttapullautin/releases/latest and extract the files where you want to use them.
 
-## Compiling ***pullauta*** from source code
-
-1) You need first to install the rust toolchain.
-
- - See https://rustup.rs  
-
-2) Then download the latest code at https://github.com/karttapullautin/karttapullautin/releases/latest
-
-3) Finally compile it
-   
-    ```
-   cargo build --release
-    ```
-
-    For maximum performance, it is recommended to compile targeting the native cpu by specifying the `target-cpu` flag. This makes sure that any instruction set extensions such as SIMD and FMA are used. This includes if your processor supports AVX, AVX2 and AVX512 (and NEON on ARM targets) as 
-the default release binaries are compiled without these enabled to be as portable as possible. If you have a relatively recent CPU (eg. Intel `skylake` or later) you should instead compile like this:
-    
-    ```
-    RUSTFLAGS="-C target-cpu=native" cargo build --release
-    ```
-
-4) The ***pullauta*** binary will be accessible in the `target/release/` directory. You can proceed and copy it to your desired directory.
-
-
 ### Converting a LiDAR file
 
-***pullauta*** accepts .LAS, .LAZ or .XYZ file with classification (xyzc).
+***pullauta*** accepts as input .LAS, .LAZ or .XYZ files.
 
 You can run the `pullauta` executable with the path to your file as argument:  
     
@@ -50,7 +22,7 @@ You can run the `pullauta` executable with the path to your file as argument:
 > ```
 > Other log level available is `warn`, in which no info of current run will be displayed, `error`, which will only show errors, and `trace` which will output a lot of log messages about small details during the processing.
 
-As output Karttapullautin writes two 600 dpi png map images. One without depressions and one with purple depressions. It also writes contours and cliffs as dxf files to temp folder to be post processed, for example using Open Orienteering Mapper or OCAD.
+As output Karttapullautin writes two 600 dpi png map images. One with and one without depressions. It also writes contours and cliffs as dxf files to temp folder to be post processed, for example using Open Orienteering Mapper or OCAD.
 
 You can re-render png map files (like with changed north line settings) by running the binary without arguments.  
     
@@ -169,15 +141,57 @@ They are:
 
 If you need to run one of those, you must use the original perl script https://www.routegadget.net/karttapullautin/ or https://github.com/linville/kartta-pack for mac and linux
 
-## Development
 
-Make your changes, then youd run:
+## Vector tiles (MVT / PMTiles)
 
+For implementation notes and the vector tile command-line interface, see the [documentation index](doc/README.md).
+
+***pullauta*** can also turn its output into **vector tiles** for web maps, without GeoJSON or any other intermediate step: contours, form lines, cliffs, knolls and
+the vegetation (as polygons) of many sheets become one [PMTiles](https://github.com/protomaps/PMTiles) archive of Mapbox Vector Tiles (z14 and a lighter z13 overview).
+
+1. In `pullauta.ini` set `vector_output = 1` (and `output_dxf = 0`): the PNG maps are skipped, and the layers (`.dxf.bin`), the vegetation raster and the water cells are written to the `temp` folder.
+2. Run ***pullauta*** on every sheet, each in its own folder (or in batch mode with `savetempfolders = 1`).
+3. Build the tiles from the folder of runs:
+
+       ./pullauta vectortiles <run folder> <output folder> [--crs <name>] [--threads N] [--no-tile-files] [--overview-zoom N|none]
+
+   `<run folder>` is a folder with one sub-folder per sheet (each with its `temp` folder), the `temp_<name>_dir` folders that batch mode saves with `savetempfolders = 1`, or a single run.
+   `--crs` is the coordinate system of the laser data, any projected CRS in metres: an EPSG code (`3067`, `EPSG:25832`), a UTM zone (`utm33n`), or a PROJ string; the default is ETRS-TM35FIN (`tm35fin`).
+
+The result is `map.pmtiles` and `metadata.json` (and `tiles/z/x/y.pbf` unless `--no-tile-files`). [examples/laz-to-pmtiles.sh](examples/laz-to-pmtiles.sh) runs the whole chain for a folder of LAZ files.
+See [doc/vectortiles.md](doc/vectortiles.md) for the tile layers, the options, the coordinate systems and the measurements, and [doc/optimizations.md](doc/optimizations.md) for how the processing was sped up.
+
+## Compiling ***pullauta*** from source code
+
+1) You need first to install the rust toolchain.
+
+ - See https://rustup.rs  
+
+2) Then download the latest code at https://github.com/karttapullautin/karttapullautin/releases/latest
+
+3) Finally compile it
+   
+    ```
     cargo build --release
+    ```
 
-The new binary will be accessible in the `target/release/` directory
+    For maximum performance, it is recommended to compile targeting the native CPU by specifying the `target-cpu` flag. This makes sure that any instruction set extensions such as SIMD and FMA are used. This includes if your processor supports AVX, AVX2 and AVX512 (and NEON on ARM targets) as 
+the default release binaries are compiled without these enabled to be as portable as possible. If you have a relatively recent CPU (eg. Intel `skylake` or later) you should instead compile like this:
+    
+    ```
+    RUSTFLAGS="-C target-cpu=native" cargo build --release
+    ```
 
-## Contributors
+4) The ***pullauta*** binary will be accessible in the `target/release/` directory. You can proceed and copy it to your desired directory.
 
-@jagge @rphlo @antbern
+## Credits
 
+@jagge - Jarkko Ryyppö: Original developer of Karttapullautin
+
+@rphlo - Raphaël Stefanini: Developer who ported Karttapullautin from Perl to Rust
+
+@antbern - Anton Berneving: Developer responsible for multiple optimizations after the Rust port
+
+For vegetation-only PMTiles, set `vegeonly = 1` and `vector_output = 1`, then run `vectortiles` with `--vegetation-only --no-tile-files`. The height grid and converted point cloud are required during classification; with `savetempfiles = 0` they are removed after the water cells are written. With `vege_bitmode = 0`, only `vegetation.png`, `vegetation.pgw`, and `water.txt` remain in a fresh temp folder. In batch mode `savetempfolders = 1` saves the raster and water cells needed by the tile builder. Use fresh folders to avoid retaining files from earlier runs.
+
+In batch mode, enable `batch = 1`, `savetempfolders = 1` and the vegetation-only settings above, then pass the batch working directory to `vectortiles`. Batch completion detection currently checks for rendered map PNGs, so a vegetation-only batch is processed again when rerun.
