@@ -1088,7 +1088,7 @@ mod tests {
         ];
         let m = mosaic(&rows, vec![]);
         let projection = super::super::project::Crs::default().projection();
-        let features = polygons(&m, &no_closing(), &projection, 2);
+        let features = polygons(&m, &no_closing(), &projection, 2).unwrap();
         let level = |f: &PolygonFeature| match f.props[1].1 {
             Value::Int(l) => l,
             _ => panic!(),
@@ -1104,7 +1104,7 @@ mod tests {
     fn open_areas_and_small_areas() {
         // one open area of 3 x 2 blocks and a single block (9 m2 < 36 m2) that is dropped
         let m = mosaic(&["yyy..", "yyy.y", ".....", "....."], vec![]);
-        let features = polygons(&m, &no_closing(), &Projection::default(), 1);
+        let features = polygons(&m, &no_closing(), &Projection::default(), 1).unwrap();
         assert_eq!(features.len(), 1);
         assert_eq!(features[0].props[0].1, Value::Str("open".into()));
     }
@@ -1117,7 +1117,8 @@ mod tests {
             &no_closing(),
             &Projection::default(),
             1,
-        );
+        )
+        .unwrap();
         let wet = polygons(
             &mosaic(
                 &rows,
@@ -1126,7 +1127,8 @@ mod tests {
             &no_closing(),
             &Projection::default(),
             1,
-        );
+        )
+        .unwrap();
         let area = |f: &[PolygonFeature]| f.iter().map(|p| p.polygon.unsigned_area()).sum::<f64>();
         assert_eq!(dry.len(), 1);
         assert!(
