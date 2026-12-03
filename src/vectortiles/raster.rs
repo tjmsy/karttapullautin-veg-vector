@@ -119,11 +119,9 @@ fn read_sheet(folder: &Path) -> anyhow::Result<Sheet> {
     Ok(sheet)
 }
 
-fn read_sheet_image(folder: &Path) -> anyhow::Result<Sheet> {
-    let temp = temp_of(folder);
-    let (x0, y0) = read_pgw(&temp.join("vegetation.pgw"))?;
-
-    let mut reader = open_sheet_decoder(folder)?;
+fn decode_sheet_classes(
+    mut reader: png::Reader<BufReader<std::fs::File>>,
+) -> anyhow::Result<(usize, usize, Vec<u8>)> {
     let (width, height) = (reader.info().width as usize, reader.info().height as usize);
     let output_size = reader
         .output_buffer_size()
@@ -139,15 +137,28 @@ fn read_sheet_image(folder: &Path) -> anyhow::Result<Sheet> {
         *index = class_of_palette_index(*index);
     }
     buffer.truncate(decoded_size);
+    Ok((width, height, buffer))
+}
 
+fn sheet_image_from_decoder(
+    folder: &Path,
+    reader: png::Reader<BufReader<std::fs::File>>,
+) -> anyhow::Result<Sheet> {
+    let temp = temp_of(folder);
+    let (x0, y0) = read_pgw(&temp.join("vegetation.pgw"))?;
+    let (width, height, classes) = decode_sheet_classes(reader)?;
     Ok(Sheet {
         x0,
         y0,
         width,
         height,
-        classes: buffer,
+        classes,
         water: Vec::new(),
     })
+}
+
+fn read_sheet_image(folder: &Path) -> anyhow::Result<Sheet> {
+    sheet_image_from_decoder(folder, open_sheet_decoder(folder)?)
 }
 
 fn open_sheet_decoder(folder: &Path) -> anyhow::Result<png::Reader<BufReader<std::fs::File>>> {
@@ -600,22 +611,17 @@ impl<'a> BlockStripReader<'a> {
             if start >= end {
                 continue;
             }
-            let use_sequential_reader = if self.sheet_readers[index].is_some() {
-                true
-            } else if self.interlaced_sheets[index].is_some() {
-                false
-            } else {
+            if self.sheet_readers[index].is_none() && self.interlaced_sheets[index].is_none() {
                 let reader = open_sheet_decoder(folder)?;
                 if reader.info().interlaced {
-                    false
+                    self.interlaced_sheets[index] =
+                        Some(sheet_image_from_decoder(folder, reader)?);
                 } else {
                     self.sheet_readers[index] = Some(SequentialSheet::new(reader));
-                    true
                 }
-            };
+            }
             let left = (bounds.0 as i64 - layout.x0) as usize;
-            if use_sequential_reader {
-                let reader = self.sheet_readers[index].as_mut().unwrap();
+            if let Some(reader) = self.sheet_readers[index].as_mut() {
                 reader.skip_to(start - sheet_top)?;
                 for row in start..end {
                     let src = reader.next_row()?;
@@ -633,12 +639,12 @@ impl<'a> BlockStripReader<'a> {
             } else {
                 // Adam7 rows are not available in final raster order until all
                 // passes have been combined, so retain one decoded frame for reuse.
-                if self.interlaced_sheets[index].is_none() {
-                    self.interlaced_sheets[index] = Some(read_sheet_image(folder)?);
-                }
-                let sheet = self.interlaced_sheets[index]
-                    .as_ref()
-                    .expect("interlaced sheet was just decoded");
+                let sheet = self.interlaced_sheets[index].as_ref().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "missing decoded vegetation image for {}",
+                        folder.display()
+                    )
+                })?;
                 for row in start..end {
                     let src = (row - sheet_top) * sheet.width;
                     let dst = (row - raster_top) * layout.width + left;

@@ -100,7 +100,7 @@ impl Timing {
         self.current_section = Some(TimingSection { name, start: now })
     }
 
-    /// Ends the currnently active section and returns its end time, or does nothing
+    /// Ends the currently active section and returns its end time, or does nothing
     /// if no section is active and returns `None`.
     pub fn end_section(&mut self) -> Option<Instant> {
         if let Some(s) = self.current_section.take() {
