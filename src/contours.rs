@@ -37,6 +37,9 @@ pub fn xyz2heightmap(
     let mut hmax: f64 = f64::MIN;
     let mut point_count = 0usize;
 
+    let profile = std::env::var_os("PULLAUTA_PROFILE_HEIGHTMAP").is_some();
+    let bounds_started = profile.then(web_time::Instant::now);
+
     let xyz_file_in = tmpfolder.join(xyzfilein);
     let mut reader = XyzInternalReader::new(fs.open(&xyz_file_in)?)?;
     while let Some(chunk) = reader.next_chunk()? {
@@ -80,6 +83,9 @@ pub fn xyz2heightmap(
         }
     }
     drop(reader);
+    if let Some(started) = bounds_started {
+        log::debug!("[heightmap profile] bounds points={} elapsed={:.3?}", point_count, started.elapsed());
+    }
     if point_count == 0 {
         return Err(anyhow::anyhow!("point cloud contains no points").into());
     }
@@ -111,6 +117,7 @@ pub fn xyz2heightmap(
     // a two-dimensional vector of (sum, count) pairs for computing averages
     let mut list_alt = Vec2D::try_new(w, h, (0f64, 0usize))?;
 
+    let accumulation_started = profile.then(web_time::Instant::now);
     let mut reader = XyzInternalReader::new(fs.open(&xyz_file_in)?)?;
 
     while let Some(chunk) = reader.next_chunk()? {
@@ -133,6 +140,9 @@ pub fn xyz2heightmap(
     }
 
     drop(reader);
+    if let Some(started) = accumulation_started {
+        log::debug!("[heightmap profile] accumulation elapsed={:.3?}", started.elapsed());
+    }
 
     let mut avg_alt = Vec2D::try_new(w, h, f64::NAN)?;
 
