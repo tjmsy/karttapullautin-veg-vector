@@ -6,6 +6,8 @@ use ini::Ini;
 pub struct Config {
     pub batch: bool,
     pub processes: u64,
+    /// Number of threads used to route one decoded point chunk to its dependent tiles.
+    pub extract_threads: usize,
 
     /// If true, use parallel decompression for LAZ files.
     pub laz_parallel: bool,
@@ -247,6 +249,10 @@ impl Config {
         let pnorthlineswidth: usize = parse_typed(gs, "northlineswidth", 0)?;
 
         let processes: u64 = parse_typed(gs, "processes", 2)?;
+        let extract_threads: usize = parse_typed(gs, "extract_threads", 1)?;
+        if !(1..=64).contains(&extract_threads) {
+            return Err("Value of `extract_threads` must be between 1 and 64".into());
+        }
         let experimental_use_in_memory_fs: bool =
             parse_bool(gs, "experimental_use_in_memory_fs", false)?;
 
@@ -443,6 +449,7 @@ impl Config {
         Ok(Self {
             batch,
             processes,
+            extract_threads,
             output_dxf,
             laz_parallel,
             experimental_use_in_memory_fs,

@@ -4,6 +4,7 @@ use itertools::izip;
 use las::{PointDataBuilder, Reader};
 use log::debug;
 use log::info;
+use rayon::prelude::*;
 use rand::prelude::*;
 use rustc_hash::FxHashMap as HashMap;
 use std::collections::hash_map::Entry;
@@ -11,6 +12,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
+
+use web_time::Instant;
 
 use crate::blocks;
 use crate::cliffs;
@@ -159,6 +163,18 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Clone + 'static>(
 
         let mut rng = rand::rng();
         let randdist = rand::distr::Bernoulli::new(thinfactor)?;
+        let profile_extract = std::env::var_os("PULLAUTA_PROFILE_EXTRACT").is_some();
+        let extract_pool = if config.extract_threads > 1 {
+            Some(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(config.extract_threads)
+                    .build()
+                    .context("creating extraction routing thread pool")?,
+            )
+        } else {
+            None
+        };
+        log::debug!("Using {} extraction routing threads", config.extract_threads);
 
         while let Some(ops) = planner.next_operation() {
             for op in ops {
@@ -167,77 +183,209 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Clone + 'static>(
                         log::trace!("Extracting from {from:?} to {to:?}");
 
                         let laz_p = plan.get_input_file(from);
+                        let extract_started = profile_extract.then(Instant::now);
+                        let mut decode_time = Duration::ZERO;
+                        let mut route_time = Duration::ZERO;
+                        let mut write_time = Duration::ZERO;
+                        let mut points_read = 0u64;
+                        let mut records_routed = 0u64;
 
                         let mut reader = Reader::with_options(fs.open(&laz_p.path)?, options)?;
 
                         let mut pd = PointDataBuilder::new().for_header(reader.header()).build();
 
                         loop {
+                            let decode_started = profile_extract.then(Instant::now);
                             let n = reader.fill_points(LAZ_BUFFER_SIZE as u64, &mut pd)?;
+                            if let Some(started) = decode_started {
+                                decode_time += started.elapsed();
+                            }
                             if n == 0 {
                                 break;
                             }
+                            points_read += n;
 
-                            // for each dependency, we need to check all points against their boundary
-                            // to know if they should be included in the output.
-                            for &to_i in &to {
-                                let to_file = plan.get_input_file(to_i);
-                                let padded_bounds = to_file.header.bounds.expand(padding);
-
-                                let to_self = to_i == from;
-
-                                // convert all read points to records
-                                records.clear();
-                                for (
-                                    pt_x,
-                                    pt_y,
-                                    pt_z,
-                                    pt_classification,
-                                    pt_number_of_returns,
-                                    pt_return_number,
-                                ) in izip!(
-                                    pd.x(),
-                                    pd.y(),
-                                    pd.z(),
-                                    pd.classification(),
-                                    pd.number_of_returns(),
-                                    pd.return_number()
-                                ) {
-                                    if (to_self || padded_bounds.contains(pt_x, pt_y))
-                                        && (thinfactor == 1.0 || rng.sample(randdist))
-                                    {
-                                        records.push(crate::io::xyz::XyzRecord {
-                                            x: pt_x,
-                                            y: pt_y,
-                                            z: (pt_z + zoff) as f32,
-                                            classification: pt_classification,
-                                            number_of_returns: pt_number_of_returns,
-                                            return_number: pt_return_number,
-                                            ..Default::default()
+                            if config.extract_threads > 1 && thinfactor == 1.0 && to.len() > 1 {
+                                // Keep each tile's writer owned by this producer thread. Route a
+                                // bounded number of destinations in parallel, then write their
+                                // results in the original destination order.
+                                let destinations = to
+                                    .iter()
+                                    .map(|&to_i| {
+                                        (
+                                            to_i,
+                                            plan.get_input_file(to_i)
+                                                .header
+                                                .bounds
+                                                .expand(padding),
+                                            to_i == from,
+                                        )
+                                    })
+                                    .collect::<Vec<_>>();
+                                for destination_group in
+                                    destinations.chunks(config.extract_threads)
+                                {
+                                    let route_started = profile_extract.then(Instant::now);
+                                    let routed = extract_pool
+                                        .as_ref()
+                                        .expect("routing pool created for parallel extraction")
+                                        .install(|| {
+                                            destination_group
+                                                .par_iter()
+                                                .map(
+                                                    |(to_i, padded_bounds, to_self)| {
+                                                        let mut routed_records = Vec::new();
+                                                        for (
+                                                            pt_x,
+                                                            pt_y,
+                                                            pt_z,
+                                                            pt_classification,
+                                                            pt_number_of_returns,
+                                                            pt_return_number,
+                                                        ) in izip!(
+                                                            pd.x(),
+                                                            pd.y(),
+                                                            pd.z(),
+                                                            pd.classification(),
+                                                            pd.number_of_returns(),
+                                                            pd.return_number()
+                                                        ) {
+                                                            if *to_self
+                                                                || padded_bounds
+                                                                    .contains(pt_x, pt_y)
+                                                            {
+                                                                routed_records.push(
+                                                                    crate::io::xyz::XyzRecord {
+                                                                        x: pt_x,
+                                                                        y: pt_y,
+                                                                        z: (pt_z + zoff) as f32,
+                                                                        classification:
+                                                                            pt_classification,
+                                                                        number_of_returns:
+                                                                            pt_number_of_returns,
+                                                                        return_number:
+                                                                            pt_return_number,
+                                                                        ..Default::default()
+                                                                    },
+                                                                );
+                                                            }
+                                                        }
+                                                        (*to_i, routed_records)
+                                                    },
+                                                )
+                                                .collect::<Vec<_>>()
                                         });
+                                    if let Some(started) = route_started {
+                                        route_time += started.elapsed();
+                                    }
+
+                                    for (to_i, routed_records) in routed {
+                                        let to_file = plan.get_input_file(to_i);
+                                        records_routed += routed_records.len() as u64;
+
+                                        let write_started = profile_extract.then(Instant::now);
+                                        let writer = match writers.entry(to_i) {
+                                            Entry::Occupied(e) => e.into_mut(),
+                                            Entry::Vacant(e) => {
+                                                let writer = XyzInternalWriter::new(
+                                                    fs.create(&to_file.staging_path)
+                                                        .context("Could not create output file")?,
+                                                );
+                                                e.insert(writer)
+                                            }
+                                        };
+                                        writer.write_records(&routed_records)?;
+                                        if let Some(started) = write_started {
+                                            write_time += started.elapsed();
+                                        }
                                     }
                                 }
+                            } else {
+                                // For thinning, preserve the current per-destination random stream.
+                                // For one destination, retain the allocation-reusing serial path.
+                                for &to_i in &to {
+                                    let to_file = plan.get_input_file(to_i);
+                                    let padded_bounds = to_file.header.bounds.expand(padding);
 
-                                // get or create the writer for this file
-                                let writer = match writers.entry(to_i) {
-                                    Entry::Occupied(e) => e.into_mut(),
-                                    Entry::Vacant(e) => {
-                                        let outfile = &to_file.staging_path;
-                                        let writer = XyzInternalWriter::new(
-                                            fs.create(outfile)
-                                                .context("Could not create output file")?,
-                                        );
-                                        e.insert(writer)
+                                    let to_self = to_i == from;
+
+                                    // convert all read points to records
+                                    let route_started = profile_extract.then(Instant::now);
+                                    records.clear();
+                                    for (
+                                        pt_x,
+                                        pt_y,
+                                        pt_z,
+                                        pt_classification,
+                                        pt_number_of_returns,
+                                        pt_return_number,
+                                    ) in izip!(
+                                        pd.x(),
+                                        pd.y(),
+                                        pd.z(),
+                                        pd.classification(),
+                                        pd.number_of_returns(),
+                                        pd.return_number()
+                                    ) {
+                                        if (to_self || padded_bounds.contains(pt_x, pt_y))
+                                            && (thinfactor == 1.0 || rng.sample(randdist))
+                                        {
+                                            records.push(crate::io::xyz::XyzRecord {
+                                                x: pt_x,
+                                                y: pt_y,
+                                                z: (pt_z + zoff) as f32,
+                                                classification: pt_classification,
+                                                number_of_returns: pt_number_of_returns,
+                                                return_number: pt_return_number,
+                                                ..Default::default()
+                                            });
+                                        }
                                     }
-                                };
+                                    if let Some(started) = route_started {
+                                        route_time += started.elapsed();
+                                    }
+                                    records_routed += records.len() as u64;
 
-                                // write all at once
-                                writer.write_records(&records)?;
+                                    // get or create the writer for this file
+                                    let write_started = profile_extract.then(Instant::now);
+                                    let writer = match writers.entry(to_i) {
+                                        Entry::Occupied(e) => e.into_mut(),
+                                        Entry::Vacant(e) => {
+                                            let outfile = &to_file.staging_path;
+                                            let writer = XyzInternalWriter::new(
+                                                fs.create(outfile)
+                                                    .context("Could not create output file")?,
+                                            );
+                                            e.insert(writer)
+                                        }
+                                    };
+
+                                    // write all at once
+                                    writer.write_records(&records)?;
+                                    if let Some(started) = write_started {
+                                        write_time += started.elapsed();
+                                    }
+                                }
                             }
+                        }
+
+                        if let Some(started) = extract_started {
+                            debug!(
+                                "[extract profile] input={} points_read={} destinations={} records_routed={} decode={:.3?} route={:.3?} write={:.3?} total={:.3?}",
+                                laz_p.path.display(),
+                                points_read,
+                                to.len(),
+                                records_routed,
+                                decode_time,
+                                route_time,
+                                write_time,
+                                started.elapsed(),
+                            );
                         }
                     }
                     Operation::Process { tile } => {
                         log::trace!("Processing tile {tile:?}");
+                        let finalize_started = profile_extract.then(Instant::now);
 
                         // make sure we close the file for this tile
                         if let Some(mut w) = writers.remove(&tile) {
@@ -245,10 +393,27 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Clone + 'static>(
                         } else {
                             anyhow::bail!("Internal error: missing writer for tile {tile:?}");
                         };
+                        let finalize_time = finalize_started.map(|started| started.elapsed());
+                        let staging_path = &plan.get_input_file(tile).staging_path;
+                        let staging_bytes = if profile_extract {
+                            Some(fs.file_size(staging_path)?)
+                        } else {
+                            None
+                        };
 
                         // finally post output file for processing!
                         // This will block the main thread if the queue is full to provide backpressure.
+                        let queue_started = profile_extract.then(Instant::now);
                         tx.push(tile);
+                        if let Some(started) = finalize_started {
+                            debug!(
+                                "[extract profile] staged_tile={tile:?} bytes={} finalize={:.3?} queue_wait={:.3?} total={:.3?}",
+                                staging_bytes.unwrap_or_default(),
+                                finalize_time.unwrap_or_default(),
+                                queue_started.map(|start| start.elapsed()).unwrap_or_default(),
+                                started.elapsed(),
+                            );
+                        }
                     }
                 }
             }
