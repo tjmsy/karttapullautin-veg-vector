@@ -11,6 +11,64 @@ use crate::io::heightmap::HeightMap;
 use crate::io::xyz::XyzInternalReader;
 use crate::vec2d::Vec2D;
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PointBounds {
+    pub xmin: f64,
+    pub xmax: f64,
+    pub ymin: f64,
+    pub ymax: f64,
+    pub count: usize,
+    pub invalid: bool,
+}
+
+impl Default for PointBounds {
+    fn default() -> Self {
+        Self {
+            xmin: f64::MAX,
+            xmax: f64::MIN,
+            ymin: f64::MAX,
+            ymax: f64::MIN,
+            count: 0,
+            invalid: false,
+        }
+    }
+}
+
+impl PointBounds {
+    pub fn add(&mut self, x: f64, y: f64, z: f32) {
+        self.invalid |= !(x.is_finite() && y.is_finite() && z.is_finite());
+        self.count = self.count.saturating_add(1);
+        if self.xmin > x {
+            self.xmin = x;
+        }
+        if self.xmax < x {
+            self.xmax = x;
+        }
+        if self.ymin > y {
+            self.ymin = y;
+        }
+        if self.ymax < y {
+            self.ymax = y;
+        }
+    }
+    pub fn merge(&mut self, other: Self) {
+        self.invalid |= other.invalid;
+        self.count = self.count.saturating_add(other.count);
+        if self.xmin > other.xmin {
+            self.xmin = other.xmin;
+        }
+        if self.xmax < other.xmax {
+            self.xmax = other.xmax;
+        }
+        if self.ymin > other.ymin {
+            self.ymin = other.ymin;
+        }
+        if self.ymax < other.ymax {
+            self.ymax = other.ymax;
+        }
+    }
+}
+
 /// Create a heightmap from a point cloud file.
 ///
 /// Loads all the points and uses those that are classified as ground or water to create a heightmap using averages.
@@ -19,6 +77,16 @@ pub fn xyz2heightmap(
     config: &Config,
     tmpfolder: &Path,
     xyzfilein: &str, // this should be point cloud in
+) -> Result<HeightMap, Box<dyn Error>> {
+    xyz2heightmap_with_bounds(fs, config, tmpfolder, xyzfilein, None)
+}
+
+pub(crate) fn xyz2heightmap_with_bounds(
+    fs: &impl FileSystem,
+    config: &Config,
+    tmpfolder: &Path,
+    xyzfilein: &str,
+    bounds: Option<PointBounds>,
 ) -> Result<HeightMap, Box<dyn Error>> {
     info!("Generating heightmap...");
     let scale = 2.0 * config.scalefactor;
@@ -41,50 +109,68 @@ pub fn xyz2heightmap(
     let bounds_started = profile.then(web_time::Instant::now);
 
     let xyz_file_in = tmpfolder.join(xyzfilein);
-    let mut reader = XyzInternalReader::new(fs.open(&xyz_file_in)?)?;
-    while let Some(chunk) = reader.next_chunk()? {
-        for r in chunk {
-            let x: f64 = r.x;
-            let y: f64 = r.y;
-            let h: f64 = r.z as f64;
-            if !(x.is_finite() && y.is_finite() && h.is_finite()) {
-                return Err(anyhow::anyhow!(
-                    "point cloud contains non-finite coordinates or elevation"
-                )
-                .into());
-            }
-            point_count = point_count
-                .checked_add(1)
-                .ok_or_else(|| anyhow::anyhow!("point cloud record count overflow"))?;
+    if let Some(bounds) = bounds {
+        if bounds.invalid {
+            return Err(anyhow::anyhow!(
+                "point cloud contains non-finite coordinates or elevation"
+            )
+            .into());
+        }
+        xmin = bounds.xmin;
+        xmax = bounds.xmax;
+        ymin = bounds.ymin;
+        ymax = bounds.ymax;
+        point_count = bounds.count;
+    } else {
+        let mut reader = XyzInternalReader::new(fs.open(&xyz_file_in)?)?;
+        while let Some(chunk) = reader.next_chunk()? {
+            for r in chunk {
+                let x: f64 = r.x;
+                let y: f64 = r.y;
+                let h: f64 = r.z as f64;
+                if !(x.is_finite() && y.is_finite() && h.is_finite()) {
+                    return Err(anyhow::anyhow!(
+                        "point cloud contains non-finite coordinates or elevation"
+                    )
+                    .into());
+                }
+                point_count = point_count
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("point cloud record count overflow"))?;
 
-            if xmin > x {
-                xmin = x;
-            }
+                if xmin > x {
+                    xmin = x;
+                }
 
-            if xmax < x {
-                xmax = x;
-            }
+                if xmax < x {
+                    xmax = x;
+                }
 
-            if ymin > y {
-                ymin = y;
-            }
+                if ymin > y {
+                    ymin = y;
+                }
 
-            if ymax < y {
-                ymax = y;
-            }
+                if ymax < y {
+                    ymax = y;
+                }
 
-            if hmin > h {
-                hmin = h;
-            }
+                if hmin > h {
+                    hmin = h;
+                }
 
-            if hmax < h {
-                hmax = h;
+                if hmax < h {
+                    hmax = h;
+                }
             }
         }
+        drop(reader);
     }
-    drop(reader);
     if let Some(started) = bounds_started {
-        log::debug!("[heightmap profile] bounds points={} elapsed={:.3?}", point_count, started.elapsed());
+        log::debug!(
+            "[heightmap profile] bounds points={} elapsed={:.3?}",
+            point_count,
+            started.elapsed()
+        );
     }
     if point_count == 0 {
         return Err(anyhow::anyhow!("point cloud contains no points").into());
@@ -141,7 +227,10 @@ pub fn xyz2heightmap(
 
     drop(reader);
     if let Some(started) = accumulation_started {
-        log::debug!("[heightmap profile] accumulation elapsed={:.3?}", started.elapsed());
+        log::debug!(
+            "[heightmap profile] accumulation elapsed={:.3?}",
+            started.elapsed()
+        );
     }
 
     let mut avg_alt = Vec2D::try_new(w, h, f64::NAN)?;
@@ -716,6 +805,80 @@ fn check_obj_in(
 #[cfg(test)]
 mod tests {
     use crate::contours;
+    use crate::io::fs::{FileSystem, memory::MemoryFileSystem};
+    use crate::io::xyz::{XyzInternalWriter, XyzRecord};
+
+    #[test]
+    fn prepared_bounds_match_scanned_heightmap_and_reject_invalid_points() {
+        let fs = MemoryFileSystem::new();
+        let folder = std::path::Path::new("bounds-test");
+        fs.create_dir_all(folder).unwrap();
+        let config = crate::config::Config::load_or_create_default().unwrap();
+        let points = [
+            XyzRecord {
+                x: -20.0,
+                y: -11.0,
+                z: 3.0,
+                classification: 2,
+                ..Default::default()
+            },
+            XyzRecord {
+                x: 12.0,
+                y: 10.0,
+                z: 5.0,
+                classification: 9,
+                ..Default::default()
+            },
+            XyzRecord {
+                x: 15.0,
+                y: 13.0,
+                z: 7.0,
+                classification: 1,
+                ..Default::default()
+            },
+        ];
+        let mut writer = XyzInternalWriter::new(fs.create(folder.join("points.xyz.bin")).unwrap());
+        writer.write_records(&points).unwrap();
+        drop(writer.finish().unwrap());
+        let mut bounds = contours::PointBounds::default();
+        let mut partial = contours::PointBounds::default();
+        bounds.add(points[0].x, points[0].y, points[0].z);
+        for p in &points[1..] {
+            partial.add(p.x, p.y, p.z);
+        }
+        bounds.merge(partial);
+        let scan = contours::xyz2heightmap(&fs, &config, folder, "points.xyz.bin").unwrap();
+        let prepared = contours::xyz2heightmap_with_bounds(
+            &fs,
+            &config,
+            folder,
+            "points.xyz.bin",
+            Some(bounds),
+        )
+        .unwrap();
+        assert_eq!(scan, prepared);
+        bounds.add(f64::NAN, 0.0, 1.0);
+        assert!(
+            contours::xyz2heightmap_with_bounds(
+                &fs,
+                &config,
+                folder,
+                "points.xyz.bin",
+                Some(bounds)
+            )
+            .is_err()
+        );
+        assert!(
+            contours::xyz2heightmap_with_bounds(
+                &fs,
+                &config,
+                folder,
+                "points.xyz.bin",
+                Some(Default::default())
+            )
+            .is_err()
+        );
+    }
     use crate::vec2d::Vec2D;
 
     fn reference_interpolate_altitude_gaps(grid: &mut Vec2D<f64>) {

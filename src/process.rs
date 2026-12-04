@@ -4,8 +4,8 @@ use itertools::izip;
 use las::{PointDataBuilder, Reader};
 use log::debug;
 use log::info;
-use rayon::prelude::*;
 use rand::prelude::*;
+use rayon::prelude::*;
 use rustc_hash::FxHashMap as HashMap;
 use std::collections::hash_map::Entry;
 use std::io::Write;
@@ -45,6 +45,18 @@ use crate::vegetation;
 // compute the number of elements we can buffer for 50MB of memory usage during LAZ -> XyzRecord conversion
 const LAZ_BUFFER_SIZE: usize =
     LAZ_BUFFER_MEMORY_BYTES / (size_of::<las::Point>() + size_of::<XyzRecord>());
+
+#[derive(Clone)]
+pub struct PreparedTile {
+    tile: InputFileIndex,
+    bounds: Option<contours::PointBounds>,
+}
+
+impl From<InputFileIndex> for PreparedTile {
+    fn from(tile: InputFileIndex) -> Self {
+        Self { tile, bounds: None }
+    }
+}
 
 // returned when zip (shapefile) inputs are given to a build without the `shapefile` feature
 const SHAPEFILE_FEATURE_DISABLED: &str =
@@ -121,7 +133,7 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Clone + 'static>(
     // Bound it based on the number of threads so that we cannot have too many files converted
     // waiting for processing at a time.
     // TODO: make it configurable?
-    let (tx, rx) = crate::util::make_bounded_queue::<InputFileIndex>((num_threads / 2).max(1));
+    let (tx, rx) = crate::util::make_bounded_queue::<PreparedTile>((num_threads / 2).max(1));
 
     // do the processing
     let mut handles: Vec<thread::JoinHandle<anyhow::Result<()>>> = Vec::with_capacity(num_threads);
@@ -146,6 +158,7 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Clone + 'static>(
         let mut planner = plan.extract_once_planner();
 
         let mut writers: HashMap<InputFileIndex, XyzInternalWriter<_>> = HashMap::default();
+        let mut bounds_by_tile: HashMap<InputFileIndex, contours::PointBounds> = HashMap::default();
 
         let options = las::ReaderOptions::default().with_laz_parallelism(if config.laz_parallel {
             las::LazParallelism::Yes
@@ -174,7 +187,10 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Clone + 'static>(
         } else {
             None
         };
-        log::debug!("Using {} extraction routing threads", config.extract_threads);
+        log::debug!(
+            "Using {} extraction routing threads",
+            config.extract_threads
+        );
 
         while let Some(ops) = planner.next_operation() {
             for op in ops {
@@ -214,16 +230,12 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Clone + 'static>(
                                     .map(|&to_i| {
                                         (
                                             to_i,
-                                            plan.get_input_file(to_i)
-                                                .header
-                                                .bounds
-                                                .expand(padding),
+                                            plan.get_input_file(to_i).header.bounds.expand(padding),
                                             to_i == from,
                                         )
                                     })
                                     .collect::<Vec<_>>();
-                                for destination_group in
-                                    destinations.chunks(config.extract_threads)
+                                for destination_group in destinations.chunks(config.extract_threads)
                                 {
                                     let route_started = profile_extract.then(Instant::now);
                                     let routed = extract_pool
@@ -232,54 +244,58 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Clone + 'static>(
                                         .install(|| {
                                             destination_group
                                                 .par_iter()
-                                                .map(
-                                                    |(to_i, padded_bounds, to_self)| {
-                                                        let mut routed_records = Vec::new();
-                                                        for (
-                                                            pt_x,
-                                                            pt_y,
-                                                            pt_z,
-                                                            pt_classification,
-                                                            pt_number_of_returns,
-                                                            pt_return_number,
-                                                        ) in izip!(
-                                                            pd.x(),
-                                                            pd.y(),
-                                                            pd.z(),
-                                                            pd.classification(),
-                                                            pd.number_of_returns(),
-                                                            pd.return_number()
-                                                        ) {
-                                                            if *to_self
-                                                                || padded_bounds
-                                                                    .contains(pt_x, pt_y)
-                                                            {
-                                                                routed_records.push(
-                                                                    crate::io::xyz::XyzRecord {
-                                                                        x: pt_x,
-                                                                        y: pt_y,
-                                                                        z: (pt_z + zoff) as f32,
-                                                                        classification:
-                                                                            pt_classification,
-                                                                        number_of_returns:
-                                                                            pt_number_of_returns,
-                                                                        return_number:
-                                                                            pt_return_number,
-                                                                        ..Default::default()
-                                                                    },
-                                                                );
-                                                            }
+                                                .map(|(to_i, padded_bounds, to_self)| {
+                                                    let mut routed_records = Vec::new();
+                                                    let mut bounds =
+                                                        contours::PointBounds::default();
+                                                    for (
+                                                        pt_x,
+                                                        pt_y,
+                                                        pt_z,
+                                                        pt_classification,
+                                                        pt_number_of_returns,
+                                                        pt_return_number,
+                                                    ) in izip!(
+                                                        pd.x(),
+                                                        pd.y(),
+                                                        pd.z(),
+                                                        pd.classification(),
+                                                        pd.number_of_returns(),
+                                                        pd.return_number()
+                                                    ) {
+                                                        if *to_self
+                                                            || padded_bounds.contains(pt_x, pt_y)
+                                                        {
+                                                            bounds.add(
+                                                                pt_x,
+                                                                pt_y,
+                                                                (pt_z + zoff) as f32,
+                                                            );
+                                                            routed_records.push(
+                                                                crate::io::xyz::XyzRecord {
+                                                                    x: pt_x,
+                                                                    y: pt_y,
+                                                                    z: (pt_z + zoff) as f32,
+                                                                    classification:
+                                                                        pt_classification,
+                                                                    number_of_returns:
+                                                                        pt_number_of_returns,
+                                                                    return_number: pt_return_number,
+                                                                    ..Default::default()
+                                                                },
+                                                            );
                                                         }
-                                                        (*to_i, routed_records)
-                                                    },
-                                                )
+                                                    }
+                                                    (*to_i, routed_records, bounds)
+                                                })
                                                 .collect::<Vec<_>>()
                                         });
                                     if let Some(started) = route_started {
                                         route_time += started.elapsed();
                                     }
 
-                                    for (to_i, routed_records) in routed {
+                                    for (to_i, routed_records, bounds) in routed {
+                                        bounds_by_tile.entry(to_i).or_default().merge(bounds);
                                         let to_file = plan.get_input_file(to_i);
                                         records_routed += routed_records.len() as u64;
 
@@ -312,6 +328,7 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Clone + 'static>(
                                     // convert all read points to records
                                     let route_started = profile_extract.then(Instant::now);
                                     records.clear();
+                                    let mut bounds = contours::PointBounds::default();
                                     for (
                                         pt_x,
                                         pt_y,
@@ -330,6 +347,7 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Clone + 'static>(
                                         if (to_self || padded_bounds.contains(pt_x, pt_y))
                                             && (thinfactor == 1.0 || rng.sample(randdist))
                                         {
+                                            bounds.add(pt_x, pt_y, (pt_z + zoff) as f32);
                                             records.push(crate::io::xyz::XyzRecord {
                                                 x: pt_x,
                                                 y: pt_y,
@@ -345,6 +363,7 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Clone + 'static>(
                                         route_time += started.elapsed();
                                     }
                                     records_routed += records.len() as u64;
+                                    bounds_by_tile.entry(to_i).or_default().merge(bounds);
 
                                     // get or create the writer for this file
                                     let write_started = profile_extract.then(Instant::now);
@@ -404,13 +423,18 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Clone + 'static>(
                         // finally post output file for processing!
                         // This will block the main thread if the queue is full to provide backpressure.
                         let queue_started = profile_extract.then(Instant::now);
-                        tx.push(tile);
+                        tx.push(PreparedTile {
+                            tile,
+                            bounds: Some(bounds_by_tile.remove(&tile).unwrap_or_default()),
+                        });
                         if let Some(started) = finalize_started {
                             debug!(
                                 "[extract profile] staged_tile={tile:?} bytes={} finalize={:.3?} queue_wait={:.3?} total={:.3?}",
                                 staging_bytes.unwrap_or_default(),
                                 finalize_time.unwrap_or_default(),
-                                queue_started.map(|start| start.elapsed()).unwrap_or_default(),
+                                queue_started
+                                    .map(|start| start.elapsed())
+                                    .unwrap_or_default(),
                                 started.elapsed(),
                             );
                         }
@@ -587,7 +611,14 @@ pub fn process_tile(
     skip_rendering: bool,
 ) -> anyhow::Result<()> {
     process_tile_inner(
-        fs, config, thread, tmpfolder, input_file, skip_rendering, false,
+        fs,
+        config,
+        thread,
+        tmpfolder,
+        input_file,
+        skip_rendering,
+        false,
+        None,
     )
 }
 
@@ -599,6 +630,7 @@ fn process_tile_inner(
     input_file: &Path,
     skip_rendering: bool,
     prepared_in_place: bool,
+    bounds: Option<contours::PointBounds>,
 ) -> anyhow::Result<()> {
     let mut timing = Timing::start_now("process_tile");
     fs.create_dir_all(tmpfolder)?;
@@ -731,11 +763,12 @@ fn process_tile_inner(
         ..
     } = config;
 
-    let xyz_03 = contours::xyz2heightmap(
+    let xyz_03 = contours::xyz2heightmap_with_bounds(
         fs,
         config,
         tmpfolder,
         "xyztemp.xyz.bin", //point cloud in
+        bounds,
     )
     .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     xyz_03
@@ -907,13 +940,13 @@ fn process_tile_inner(
     Ok(())
 }
 
-pub fn batch_process(
+pub fn batch_process<T: Into<PreparedTile>>(
     conf: &Config,
     fs: &impl FileSystem,
     thread: &String,
     has_zip: bool,
     plan: Arc<Plan>,
-    rx: Consumer<InputFileIndex>,
+    rx: Consumer<T>,
 ) -> anyhow::Result<()> {
     let &Config {
         vegeonly,
@@ -931,7 +964,9 @@ pub fn batch_process(
     let mut worker_error = None;
     // Keep draining the queue after a failed tile so the producer cannot block
     // forever when all workers have encountered an error.
-    while let Some(laz_path) = rx.pop() {
+    while let Some(prepared) = rx.pop() {
+        let prepared = prepared.into();
+        let laz_path = prepared.tile;
         if worker_error.is_some() {
             continue;
         }
@@ -993,7 +1028,14 @@ pub fn batch_process(
 
                 // Process the tile
                 process_tile_inner(
-                    fs, conf, thread, &tmpfolder, &tmp_filename, has_zip, direct_staging,
+                    fs,
+                    conf,
+                    thread,
+                    &tmpfolder,
+                    &tmp_filename,
+                    has_zip,
+                    direct_staging,
+                    prepared.bounds,
                 )?;
 
                 if has_zip && !vegeonly && !cliffsonly && !contoursonly {
