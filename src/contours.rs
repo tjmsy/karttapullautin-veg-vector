@@ -101,8 +101,6 @@ pub(crate) fn xyz2heightmap_with_bounds(
     let mut ymin: f64 = f64::MAX;
     let mut ymax: f64 = f64::MIN;
 
-    let mut hmin: f64 = f64::MAX;
-    let mut hmax: f64 = f64::MIN;
     let mut point_count = 0usize;
 
     let profile = std::env::var_os("PULLAUTA_PROFILE_HEIGHTMAP").is_some();
@@ -152,14 +150,6 @@ pub(crate) fn xyz2heightmap_with_bounds(
 
                 if ymax < y {
                     ymax = y;
-                }
-
-                if hmin > h {
-                    hmin = h;
-                }
-
-                if hmax < h {
-                    hmax = h;
                 }
             }
         }

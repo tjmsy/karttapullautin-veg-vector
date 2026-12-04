@@ -58,6 +58,13 @@ impl From<InputFileIndex> for PreparedTile {
     }
 }
 
+/// Optional tile-run inputs when the point cloud is already staged or scanned.
+#[derive(Default)]
+struct ProcessTileExtras {
+    prepared_in_place: bool,
+    bounds: Option<contours::PointBounds>,
+}
+
 // returned when zip (shapefile) inputs are given to a build without the `shapefile` feature
 const SHAPEFILE_FEATURE_DISABLED: &str =
     "Zip files were given, but pullauta was built without the `shapefile` feature";
@@ -617,8 +624,7 @@ pub fn process_tile(
         tmpfolder,
         input_file,
         skip_rendering,
-        false,
-        None,
+        ProcessTileExtras::default(),
     )
 }
 
@@ -629,9 +635,12 @@ fn process_tile_inner(
     tmpfolder: &Path,
     input_file: &Path,
     skip_rendering: bool,
-    prepared_in_place: bool,
-    bounds: Option<contours::PointBounds>,
+    extras: ProcessTileExtras,
 ) -> anyhow::Result<()> {
+    let ProcessTileExtras {
+        prepared_in_place,
+        bounds,
+    } = extras;
     let mut timing = Timing::start_now("process_tile");
     fs.create_dir_all(tmpfolder)?;
 
@@ -1043,8 +1052,10 @@ pub fn batch_process<T: Into<PreparedTile>>(
                     &tmpfolder,
                     &tmp_filename,
                     has_zip,
-                    direct_staging,
-                    prepared.bounds,
+                    ProcessTileExtras {
+                        prepared_in_place: direct_staging,
+                        bounds: prepared.bounds,
+                    },
                 )?;
 
                 if has_zip && !vegeonly && !cliffsonly && !contoursonly {
