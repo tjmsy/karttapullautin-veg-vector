@@ -586,6 +586,20 @@ pub fn process_tile(
     input_file: &Path,
     skip_rendering: bool,
 ) -> anyhow::Result<()> {
+    process_tile_inner(
+        fs, config, thread, tmpfolder, input_file, skip_rendering, false,
+    )
+}
+
+fn process_tile_inner(
+    fs: &impl FileSystem,
+    config: &Config,
+    thread: &String,
+    tmpfolder: &Path,
+    input_file: &Path,
+    skip_rendering: bool,
+    prepared_in_place: bool,
+) -> anyhow::Result<()> {
     let mut timing = Timing::start_now("process_tile");
     fs.create_dir_all(tmpfolder)?;
 
@@ -690,8 +704,13 @@ pub fn process_tile(
         }
         writer.finish()?;
     } else if filename.ends_with(".xyz.bin") {
-        info!("Copying input file");
-        fs.copy(input_file, target_file)?;
+        if prepared_in_place {
+            anyhow::ensure!(input_file == target_file, "prepared input path mismatch");
+            debug!("Using prepared input file in place");
+        } else {
+            info!("Copying input file");
+            fs.copy(input_file, target_file)?;
+        }
     } else {
         return Err(anyhow::anyhow!(
             "Unsupported input file: {}",
@@ -937,16 +956,26 @@ pub fn batch_process(
                     maxy,
                 } = file_to_process.header.bounds;
 
-                // we need to move the input points from the staging to our own temporary folder
-                let tmp_filename = PathBuf::from(format!("temp{thread}.xyz.bin"));
+                let tmpfolder = PathBuf::from(format!("temp{thread}"));
+                // This mode deletes both temporary copies after use, so move the
+                // owned staging file directly to the location consumers read.
+                let direct_staging = vegeonly && conf.vector_output && !savetempfiles;
+                let tmp_filename = if direct_staging {
+                    fs.create_dir_all(&tmpfolder)?;
+                    let target = tmpfolder.join("xyztemp.xyz.bin");
+                    if fs.exists(&target) {
+                        fs.remove_file(&target)?;
+                    }
+                    target
+                } else {
+                    PathBuf::from(format!("temp{thread}.xyz.bin"))
+                };
                 debug!(
                     "Moving input file {} -> {}",
                     file_to_process.staging_path.display(),
                     tmp_filename.display()
                 );
                 fs.rename(&file_to_process.staging_path, &tmp_filename)?;
-
-                let tmpfolder = PathBuf::from(format!("temp{thread}"));
 
                 if !has_zip {
                     // Delete artifacts of a previous run where there would have been a zip
@@ -961,10 +990,9 @@ pub fn batch_process(
                 }
 
                 // Process the tile
-                process_tile(fs, conf, thread, &tmpfolder, &tmp_filename, has_zip)?;
-                if vegeonly && conf.vector_output && !savetempfiles {
-                    fs.remove_file(&tmp_filename)?;
-                }
+                process_tile_inner(
+                    fs, conf, thread, &tmpfolder, &tmp_filename, has_zip, direct_staging,
+                )?;
 
                 if has_zip && !vegeonly && !cliffsonly && !contoursonly {
                     process_zip(fs, conf, thread, &tmpfolder, &[], true)?;
