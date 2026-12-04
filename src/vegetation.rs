@@ -77,15 +77,16 @@ pub fn makevege(
     config: &Config,
     tmpfolder: &Path,
 ) -> Result<(), Box<dyn Error>> {
-    makevege_impl(fs, config, tmpfolder, false)
+    makevege_impl(fs, config, tmpfolder, false, None)
 }
 
 pub(crate) fn makevege_with_water(
     fs: &impl FileSystem,
     config: &Config,
     tmpfolder: &Path,
+    heightmap: Option<&HeightMap>,
 ) -> Result<(), Box<dyn Error>> {
-    makevege_impl(fs, config, tmpfolder, true)
+    makevege_impl(fs, config, tmpfolder, true, heightmap)
 }
 
 fn makevege_impl(
@@ -93,12 +94,18 @@ fn makevege_impl(
     config: &Config,
     tmpfolder: &Path,
     collect_water: bool,
+    heightmap: Option<&HeightMap>,
 ) -> Result<(), Box<dyn Error>> {
     info!("Generating vegetation...");
 
-    let heightmap_in = tmpfolder.join("xyz2.hmap");
-    let mut reader = fs.open(heightmap_in)?;
-    let hmap = HeightMap::from_bytes(&mut reader)?;
+    let loaded_heightmap;
+    let hmap = if let Some(heightmap) = heightmap {
+        heightmap
+    } else {
+        let mut reader = fs.open(tmpfolder.join("xyz2.hmap"))?;
+        loaded_heightmap = HeightMap::from_bytes(&mut reader)?;
+        &loaded_heightmap
+    };
 
     // in world coordinates
     let size = hmap.scale;
@@ -827,14 +834,15 @@ mod tests {
             let fs = MemoryFileSystem::new();
             let folder = Path::new("water-test");
             fs.create_dir_all(folder).unwrap();
-            HeightMap {
+            let heightmap = HeightMap {
                 xoffset: -12.0,
                 yoffset: -9.0,
                 scale: 3.0,
                 grid: Vec2D::new(60, 72, 0.0),
-            }
-            .to_file(&fs, folder.join("xyz2.hmap"))
-            .unwrap();
+            };
+            heightmap
+                .to_file(&fs, folder.join("xyz2.hmap"))
+                .unwrap();
             let mut config = Config::load_or_create_default().unwrap();
             config.vegeonly = true;
             config.vector_output = true;
@@ -858,7 +866,7 @@ mod tests {
                     .unwrap();
             }
             drop(writer.finish().unwrap());
-            makevege_with_water(&fs, &config, folder).unwrap();
+            makevege_with_water(&fs, &config, folder, None).unwrap();
             let combined = fs.read_to_string(folder.join("water.txt")).unwrap();
             assert!(!combined.is_empty());
             watercells(&fs, &config, folder).unwrap();
@@ -866,6 +874,19 @@ mod tests {
                 combined,
                 fs.read_to_string(folder.join("water.txt")).unwrap()
             );
+            let expected_image = fs.read_image_png(folder.join("vegetation.png")).unwrap();
+            let expected_pgw = fs.read_to_string(folder.join("vegetation.pgw")).unwrap();
+            fs.remove_file(folder.join("xyz2.hmap")).unwrap();
+            makevege_with_water(&fs, &config, folder, Some(&heightmap)).unwrap();
+            assert_eq!(
+                expected_image,
+                fs.read_image_png(folder.join("vegetation.png")).unwrap()
+            );
+            assert_eq!(
+                expected_pgw,
+                fs.read_to_string(folder.join("vegetation.pgw")).unwrap()
+            );
+            assert_eq!(combined, fs.read_to_string(folder.join("water.txt")).unwrap());
         }
     }
 

@@ -771,12 +771,15 @@ fn process_tile_inner(
         bounds,
     )
     .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    xyz_03
-        .to_file(
-            fs,
-            tmpfolder.join(if vegeonly { "xyz2.hmap" } else { "xyz_03.hmap" }),
-        )
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let keep_heightmap_in_memory = vegeonly && config.vector_output && !config.savetempfiles;
+    if !keep_heightmap_in_memory {
+        xyz_03
+            .to_file(
+                fs,
+                tmpfolder.join(if vegeonly { "xyz2.hmap" } else { "xyz_03.hmap" }),
+            )
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    }
 
     if !(vegeonly || cliffsonly) {
         contours::heightmap2contours(
@@ -789,7 +792,11 @@ fn process_tile_inner(
         )
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     }
-    drop(xyz_03);
+    let retained_heightmap = if keep_heightmap_in_memory {
+        Some(xyz_03)
+    } else {
+        None
+    };
 
     // copy the generated heightmap
     if !vegeonly {
@@ -871,7 +878,7 @@ fn process_tile_inner(
         info!("Vegetation generation");
         timing.start_section("vegetation generation");
         let make_vegetation = if config.vector_output && vegeonly {
-            vegetation::makevege_with_water(fs, config, tmpfolder)
+            vegetation::makevege_with_water(fs, config, tmpfolder, retained_heightmap.as_ref())
         } else {
             vegetation::makevege(fs, config, tmpfolder)
         };
@@ -892,8 +899,10 @@ fn process_tile_inner(
     if config.vector_output && vegeonly {
         timing.start_section("temporary file cleanup");
         if !config.savetempfiles {
-            for name in ["xyztemp.xyz.bin", "xyz2.hmap"] {
-                fs.remove_file(tmpfolder.join(name))?;
+            fs.remove_file(tmpfolder.join("xyztemp.xyz.bin"))?;
+            let heightmap = tmpfolder.join("xyz2.hmap");
+            if fs.exists(&heightmap) {
+                fs.remove_file(heightmap)?;
             }
         }
     } else if config.vector_output && !vegeonly && !contoursonly && !cliffsonly {
