@@ -54,6 +54,14 @@ pub fn watercells(
         }
     }
 
+    write_water_cells(fs, tmpfolder, cells)
+}
+
+fn write_water_cells(
+    fs: &impl FileSystem,
+    tmpfolder: &Path,
+    cells: FxHashMap<(i64, i64), (u32, u32)>,
+) -> Result<(), Box<dyn Error>> {
     let mut wet: Vec<_> = cells.into_iter().filter(|(_, (w, _))| *w > 0).collect();
     wet.sort_unstable_by_key(|(cell, _)| *cell);
     let mut out = std::io::BufWriter::new(fs.create(tmpfolder.join("water.txt"))?);
@@ -68,6 +76,23 @@ pub fn makevege(
     fs: &impl FileSystem,
     config: &Config,
     tmpfolder: &Path,
+) -> Result<(), Box<dyn Error>> {
+    makevege_impl(fs, config, tmpfolder, false)
+}
+
+pub(crate) fn makevege_with_water(
+    fs: &impl FileSystem,
+    config: &Config,
+    tmpfolder: &Path,
+) -> Result<(), Box<dyn Error>> {
+    makevege_impl(fs, config, tmpfolder, true)
+}
+
+fn makevege_impl(
+    fs: &impl FileSystem,
+    config: &Config,
+    tmpfolder: &Path,
+    collect_water: bool,
 ) -> Result<(), Box<dyn Error>> {
     info!("Generating vegetation...");
 
@@ -128,9 +153,18 @@ pub fn makevege(
     let mut noyhit = Vec2D::new(w_3, h_3, 0_u32); // 3.0
 
     let mut i = 0;
+    let mut water_cells = collect_water.then(FxHashMap::<(i64, i64), (u32, u32)>::default);
     let mut reader = XyzInternalReader::new(fs.open(&xyz_file_in)?)?;
     while let Some(chunk) = reader.next_chunk()? {
         for r in chunk {
+            if let Some(cells) = &mut water_cells {
+                let cell = (((r.x - xmin) / 3.0) as i64, ((ymax - r.y) / 3.0) as i64);
+                let counts = cells.entry(cell).or_insert((0, 0));
+                counts.1 += 1;
+                if r.classification == config.water_class {
+                    counts.0 += 1;
+                }
+            }
             if vegethin == 0 || ((i + 1) as u32).is_multiple_of(vegethin) {
                 let x: f64 = r.x;
                 let y: f64 = r.y;
@@ -162,6 +196,9 @@ pub fn makevege(
 
             i += 1;
         }
+    }
+    if let Some(cells) = water_cells {
+        write_water_cells(fs, tmpfolder, cells)?;
     }
     // rebind the variables to be non-mut for the rest of the function
     let (top, yhit, noyhit) = (top, yhit, noyhit);
@@ -783,6 +820,54 @@ mod tests {
     use crate::io::fs::memory::MemoryFileSystem;
     use crate::io::xyz::{XyzInternalWriter, XyzRecord};
     use std::sync::OnceLock;
+
+    #[test]
+    fn water_collected_during_vegetation_matches_separate_scan() {
+        for (save, bitmode) in [(false, false), (true, false), (false, true)] {
+            let fs = MemoryFileSystem::new();
+            let folder = Path::new("water-test");
+            fs.create_dir_all(folder).unwrap();
+            HeightMap {
+                xoffset: -12.0,
+                yoffset: -9.0,
+                scale: 3.0,
+                grid: Vec2D::new(60, 72, 0.0),
+            }
+            .to_file(&fs, folder.join("xyz2.hmap"))
+            .unwrap();
+            let mut config = Config::load_or_create_default().unwrap();
+            config.vegeonly = true;
+            config.vector_output = true;
+            config.savetempfiles = save;
+            config.vege_bitmode = bitmode;
+            config.vegethin = 3;
+            config.water_class = 9;
+            let mut writer =
+                XyzInternalWriter::new(fs.create(folder.join("xyztemp.xyz.bin")).unwrap());
+            for (x, y, class) in [(0.0, 0.0, 9), (0.1, 0.1, 2), (3.0, 3.0, 1), (3.1, 3.1, 9)] {
+                writer
+                    .write_records(&[XyzRecord {
+                        x,
+                        y,
+                        z: 0.5,
+                        classification: class,
+                        number_of_returns: 1,
+                        return_number: 1,
+                        ..Default::default()
+                    }])
+                    .unwrap();
+            }
+            drop(writer.finish().unwrap());
+            makevege_with_water(&fs, &config, folder).unwrap();
+            let combined = fs.read_to_string(folder.join("water.txt")).unwrap();
+            assert!(!combined.is_empty());
+            watercells(&fs, &config, folder).unwrap();
+            assert_eq!(
+                combined,
+                fs.read_to_string(folder.join("water.txt")).unwrap()
+            );
+        }
+    }
 
     struct UndergrowthOutput {
         category: u8,

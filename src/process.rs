@@ -837,8 +837,12 @@ fn process_tile_inner(
     if !cliffsonly && !contoursonly {
         info!("Vegetation generation");
         timing.start_section("vegetation generation");
-        vegetation::makevege(fs, config, tmpfolder)
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        let make_vegetation = if config.vector_output && vegeonly {
+            vegetation::makevege_with_water(fs, config, tmpfolder)
+        } else {
+            vegetation::makevege(fs, config, tmpfolder)
+        };
+        make_vegetation.map_err(|error| anyhow::anyhow!(error.to_string()))?;
     }
 
     if !vegeonly && !contoursonly {
@@ -853,9 +857,7 @@ fn process_tile_inner(
         blocks::blocks(fs, tmpfolder).map_err(|error| anyhow::anyhow!(error.to_string()))?;
     }
     if config.vector_output && vegeonly {
-        timing.start_section("water cells");
-        vegetation::watercells(fs, config, tmpfolder)
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        timing.start_section("temporary file cleanup");
         if !config.savetempfiles {
             for name in ["xyztemp.xyz.bin", "xyz2.hmap"] {
                 fs.remove_file(tmpfolder.join(name))?;
