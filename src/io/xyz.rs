@@ -130,6 +130,10 @@ impl<R: Read> XyzInternalReader<R> {
         })
     }
 
+    pub fn record_count(&self) -> u64 {
+        self.n_records
+    }
+
     pub fn next_chunk(&mut self) -> std::io::Result<Option<&[XyzRecord]>> {
         if self.records_read >= self.n_records {
             if let Some(start) = self.start {

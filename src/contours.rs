@@ -8,7 +8,7 @@ use crate::constants::{CONTOUR_CORNER_SNAP_M, ELEVATION_SNAP_M};
 use crate::geometry::{BinaryDxf, Bounds, Classification, Point2, Polylines};
 use crate::io::fs::FileSystem;
 use crate::io::heightmap::HeightMap;
-use crate::io::xyz::XyzInternalReader;
+use crate::io::xyz::{XyzInternalReader, XyzRecord};
 use crate::vec2d::Vec2D;
 
 #[derive(Clone, Copy, Debug)]
@@ -78,7 +78,12 @@ pub fn xyz2heightmap(
     tmpfolder: &Path,
     xyzfilein: &str, // this should be point cloud in
 ) -> Result<HeightMap, Box<dyn Error>> {
-    xyz2heightmap_with_bounds(fs, config, tmpfolder, xyzfilein, None)
+    Ok(xyz2heightmap_with_bounds(fs, config, tmpfolder, xyzfilein, None, false)?.heightmap)
+}
+
+pub(crate) struct HeightmapBuild {
+    pub heightmap: HeightMap,
+    pub points: Option<Vec<XyzRecord>>,
 }
 
 pub(crate) fn xyz2heightmap_with_bounds(
@@ -87,7 +92,8 @@ pub(crate) fn xyz2heightmap_with_bounds(
     tmpfolder: &Path,
     xyzfilein: &str,
     bounds: Option<PointBounds>,
-) -> Result<HeightMap, Box<dyn Error>> {
+    retain_points: bool,
+) -> Result<HeightmapBuild, Box<dyn Error>> {
     info!("Generating heightmap...");
     let scale = 2.0 * config.scalefactor;
     if !(scale.is_finite() && scale > 0.0) {
@@ -195,8 +201,24 @@ pub(crate) fn xyz2heightmap_with_bounds(
 
     let accumulation_started = profile.then(web_time::Instant::now);
     let mut reader = XyzInternalReader::new(fs.open(&xyz_file_in)?)?;
+    // Keep one copy for the later vegetation passes when it fits. An 8 million
+    // point sheet is about 200 MB and otherwise has to be read twice more.
+    let mut retained_points = retain_points.then(|| {
+        const MAX_BYTES: u64 = 512 * 1024 * 1024;
+        let count = reader.record_count();
+        let bytes = count.saturating_mul(size_of::<XyzRecord>() as u64);
+        if bytes == 0 || bytes > MAX_BYTES || count > usize::MAX as u64 {
+            return None;
+        }
+        let mut points = Vec::new();
+        points.try_reserve_exact(count as usize).ok()?;
+        Some(points)
+    });
 
     while let Some(chunk) = reader.next_chunk()? {
+        if let Some(Some(points)) = &mut retained_points {
+            points.extend_from_slice(chunk);
+        }
         for r in chunk {
             if r.classification == 2 || r.classification == config.water_class {
                 let x: f64 = r.x;
@@ -246,7 +268,10 @@ pub(crate) fn xyz2heightmap_with_bounds(
         grid: avg_alt,
     };
 
-    Ok(hmap)
+    Ok(HeightmapBuild {
+        heightmap: hmap,
+        points: retained_points.flatten(),
+    })
 }
 
 /// Interpolate missing values in scan order using the nearest already-available value on the
@@ -844,9 +869,11 @@ mod tests {
             folder,
             "points.xyz.bin",
             Some(bounds),
+            true,
         )
         .unwrap();
-        assert_eq!(scan, prepared);
+        assert_eq!(scan, prepared.heightmap);
+        assert_eq!(prepared.points.unwrap().len(), points.len());
         bounds.add(f64::NAN, 0.0, 1.0);
         assert!(
             contours::xyz2heightmap_with_bounds(
@@ -854,7 +881,8 @@ mod tests {
                 &config,
                 folder,
                 "points.xyz.bin",
-                Some(bounds)
+                Some(bounds),
+                false,
             )
             .is_err()
         );
@@ -864,7 +892,8 @@ mod tests {
                 &config,
                 folder,
                 "points.xyz.bin",
-                Some(Default::default())
+                Some(Default::default()),
+                false,
             )
             .is_err()
         );

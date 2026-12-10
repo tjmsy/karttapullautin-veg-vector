@@ -614,8 +614,7 @@ impl<'a> BlockStripReader<'a> {
             if self.sheet_readers[index].is_none() && self.interlaced_sheets[index].is_none() {
                 let reader = open_sheet_decoder(folder)?;
                 if reader.info().interlaced {
-                    self.interlaced_sheets[index] =
-                        Some(sheet_image_from_decoder(folder, reader)?);
+                    self.interlaced_sheets[index] = Some(sheet_image_from_decoder(folder, reader)?);
                 } else {
                     self.sheet_readers[index] = Some(SequentialSheet::new(reader));
                 }
@@ -640,10 +639,7 @@ impl<'a> BlockStripReader<'a> {
                 // Adam7 rows are not available in final raster order until all
                 // passes have been combined, so retain one decoded frame for reuse.
                 let sheet = self.interlaced_sheets[index].as_ref().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "missing decoded vegetation image for {}",
-                        folder.display()
-                    )
+                    anyhow::anyhow!("missing decoded vegetation image for {}", folder.display())
                 })?;
                 for row in start..end {
                     let src = (row - sheet_top) * sheet.width;

@@ -65,6 +65,24 @@ struct ProcessTileExtras {
     bounds: Option<contours::PointBounds>,
 }
 
+fn fan_out_unthinned(
+    points: &[XyzRecord],
+    destinations: &[(InputFileIndex, crate::plan::Rect, bool)],
+    routed: &mut [Vec<XyzRecord>],
+    bounds: &mut [contours::PointBounds],
+) {
+    for point in points {
+        for ((_, rect, to_self), bucket, bound) in
+            izip!(destinations.iter(), routed.iter_mut(), bounds.iter_mut())
+        {
+            if *to_self || rect.contains(point.x, point.y) {
+                bound.add(point.x, point.y, point.z);
+                bucket.push(*point);
+            }
+        }
+    }
+}
+
 // returned when zip (shapefile) inputs are given to a build without the `shapefile` feature
 const SHAPEFILE_FEATURE_DISABLED: &str =
     "Zip files were given, but pullauta was built without the `shapefile` feature";
@@ -216,6 +234,18 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Clone + 'static>(
                         let mut reader = Reader::with_options(fs.open(&laz_p.path)?, options)?;
 
                         let mut pd = PointDataBuilder::new().for_header(reader.header()).build();
+                        let destinations = to
+                            .iter()
+                            .map(|&to_i| {
+                                (
+                                    to_i,
+                                    plan.get_input_file(to_i).header.bounds.expand(padding),
+                                    to_i == from,
+                                )
+                            })
+                            .collect::<Vec<_>>();
+                        let mut routed_sets = vec![Vec::<XyzRecord>::new(); destinations.len()];
+                        let mut decoded = Vec::<XyzRecord>::new();
 
                         loop {
                             let decode_started = profile_extract.then(Instant::now);
@@ -228,99 +258,125 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Clone + 'static>(
                             }
                             points_read += n;
 
-                            if config.extract_threads > 1 && thinfactor == 1.0 && to.len() > 1 {
-                                // Keep each tile's writer owned by this producer thread. Route a
-                                // bounded number of destinations in parallel, then write their
-                                // results in the original destination order.
-                                let destinations = to
-                                    .iter()
-                                    .map(|&to_i| {
-                                        (
-                                            to_i,
-                                            plan.get_input_file(to_i).header.bounds.expand(padding),
-                                            to_i == from,
-                                        )
-                                    })
-                                    .collect::<Vec<_>>();
-                                for destination_group in destinations.chunks(config.extract_threads)
+                            if destinations.len() > 1 {
+                                // Decode each point once, then test every destination. The previous
+                                // path decoded the whole chunk again for each tile.
+                                let route_started = profile_extract.then(Instant::now);
+                                decoded.clear();
+                                for (
+                                    pt_x,
+                                    pt_y,
+                                    pt_z,
+                                    pt_classification,
+                                    pt_number_of_returns,
+                                    pt_return_number,
+                                ) in izip!(
+                                    pd.x(),
+                                    pd.y(),
+                                    pd.z(),
+                                    pd.classification(),
+                                    pd.number_of_returns(),
+                                    pd.return_number()
+                                ) {
+                                    decoded.push(XyzRecord {
+                                        x: pt_x,
+                                        y: pt_y,
+                                        z: (pt_z + zoff) as f32,
+                                        classification: pt_classification,
+                                        number_of_returns: pt_number_of_returns,
+                                        return_number: pt_return_number,
+                                        ..Default::default()
+                                    });
+                                }
+                                for bucket in &mut routed_sets {
+                                    bucket.clear();
+                                }
+                                let mut chunk_bounds =
+                                    vec![contours::PointBounds::default(); destinations.len()];
+                                if thinfactor == 1.0
+                                    && config.extract_threads > 1
+                                    && decoded.len() >= 8192
                                 {
-                                    let route_started = profile_extract.then(Instant::now);
-                                    let routed = extract_pool
+                                    let chunk_len = decoded.len().div_ceil(config.extract_threads);
+                                    let partials = extract_pool
                                         .as_ref()
                                         .expect("routing pool created for parallel extraction")
                                         .install(|| {
-                                            destination_group
-                                                .par_iter()
-                                                .map(|(to_i, padded_bounds, to_self)| {
-                                                    let mut routed_records = Vec::new();
-                                                    let mut bounds =
+                                            decoded
+                                                .par_chunks(chunk_len)
+                                                .map(|chunk| {
+                                                    let mut local_routed =
+                                                        vec![Vec::new(); destinations.len()];
+                                                    let mut local_bounds = vec![
                                                         contours::PointBounds::default();
-                                                    for (
-                                                        pt_x,
-                                                        pt_y,
-                                                        pt_z,
-                                                        pt_classification,
-                                                        pt_number_of_returns,
-                                                        pt_return_number,
-                                                    ) in izip!(
-                                                        pd.x(),
-                                                        pd.y(),
-                                                        pd.z(),
-                                                        pd.classification(),
-                                                        pd.number_of_returns(),
-                                                        pd.return_number()
-                                                    ) {
-                                                        if *to_self
-                                                            || padded_bounds.contains(pt_x, pt_y)
-                                                        {
-                                                            bounds.add(
-                                                                pt_x,
-                                                                pt_y,
-                                                                (pt_z + zoff) as f32,
-                                                            );
-                                                            routed_records.push(
-                                                                crate::io::xyz::XyzRecord {
-                                                                    x: pt_x,
-                                                                    y: pt_y,
-                                                                    z: (pt_z + zoff) as f32,
-                                                                    classification:
-                                                                        pt_classification,
-                                                                    number_of_returns:
-                                                                        pt_number_of_returns,
-                                                                    return_number: pt_return_number,
-                                                                    ..Default::default()
-                                                                },
-                                                            );
-                                                        }
-                                                    }
-                                                    (*to_i, routed_records, bounds)
+                                                        destinations.len()
+                                                    ];
+                                                    fan_out_unthinned(
+                                                        chunk,
+                                                        &destinations,
+                                                        &mut local_routed,
+                                                        &mut local_bounds,
+                                                    );
+                                                    (local_routed, local_bounds)
                                                 })
                                                 .collect::<Vec<_>>()
                                         });
-                                    if let Some(started) = route_started {
-                                        route_time += started.elapsed();
-                                    }
-
-                                    for (to_i, routed_records, bounds) in routed {
-                                        bounds_by_tile.entry(to_i).or_default().merge(bounds);
-                                        let to_file = plan.get_input_file(to_i);
-                                        records_routed += routed_records.len() as u64;
-
-                                        let write_started = profile_extract.then(Instant::now);
-                                        let writer = match writers.entry(to_i) {
-                                            Entry::Occupied(e) => e.into_mut(),
-                                            Entry::Vacant(e) => {
-                                                let writer = XyzInternalWriter::new(
-                                                    fs.create(&to_file.staging_path)
-                                                        .context("Could not create output file")?,
-                                                );
-                                                e.insert(writer)
-                                            }
-                                        };
-                                        writer.write_records(&routed_records)?;
-                                        if let Some(started) = write_started {
-                                            write_time += started.elapsed();
+                                    for (local_routed, local_bounds) in partials {
+                                        for (dst, src) in routed_sets.iter_mut().zip(local_routed) {
+                                            dst.extend_from_slice(&src);
                                         }
+                                        for (dst, src) in chunk_bounds.iter_mut().zip(local_bounds)
+                                        {
+                                            dst.merge(src);
+                                        }
+                                    }
+                                } else if thinfactor == 1.0 {
+                                    fan_out_unthinned(
+                                        &decoded,
+                                        &destinations,
+                                        &mut routed_sets,
+                                        &mut chunk_bounds,
+                                    );
+                                } else {
+                                    // Thinning keeps the per-destination random stream: every point
+                                    // of one tile is sampled before the next tile.
+                                    for (index, (_, rect, to_self)) in
+                                        destinations.iter().enumerate()
+                                    {
+                                        for point in &decoded {
+                                            if (*to_self || rect.contains(point.x, point.y))
+                                                && rng.sample(randdist)
+                                            {
+                                                chunk_bounds[index].add(point.x, point.y, point.z);
+                                                routed_sets[index].push(*point);
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(started) = route_started {
+                                    route_time += started.elapsed();
+                                }
+                                for (index, (to_i, _, _)) in destinations.iter().enumerate() {
+                                    bounds_by_tile
+                                        .entry(*to_i)
+                                        .or_default()
+                                        .merge(chunk_bounds[index]);
+                                    let to_file = plan.get_input_file(*to_i);
+                                    records_routed += routed_sets[index].len() as u64;
+                                    let write_started = profile_extract.then(Instant::now);
+                                    let writer = match writers.entry(*to_i) {
+                                        Entry::Occupied(e) => e.into_mut(),
+                                        Entry::Vacant(e) => {
+                                            let writer = XyzInternalWriter::new(
+                                                fs.create(&to_file.staging_path)
+                                                    .context("Could not create output file")?,
+                                            );
+                                            e.insert(writer)
+                                        }
+                                    };
+                                    writer.write_records(&routed_sets[index])?;
+                                    if let Some(started) = write_started {
+                                        write_time += started.elapsed();
                                     }
                                 }
                             } else {
@@ -772,12 +828,16 @@ fn process_tile_inner(
         ..
     } = config;
 
-    let xyz_03 = contours::xyz2heightmap_with_bounds(
+    let contours::HeightmapBuild {
+        heightmap: xyz_03,
+        points: retained_points,
+    } = contours::xyz2heightmap_with_bounds(
         fs,
         config,
         tmpfolder,
         "xyztemp.xyz.bin", //point cloud in
         bounds,
+        vegeonly && !cliffsonly && !contoursonly,
     )
     .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let keep_heightmap_in_memory = vegeonly && config.vector_output && !config.savetempfiles;
@@ -887,7 +947,21 @@ fn process_tile_inner(
         info!("Vegetation generation");
         timing.start_section("vegetation generation");
         let make_vegetation = if config.vector_output && vegeonly {
-            vegetation::makevege_with_water(fs, config, tmpfolder, retained_heightmap.as_ref())
+            vegetation::makevege_with_water(
+                fs,
+                config,
+                tmpfolder,
+                retained_heightmap.as_ref(),
+                retained_points.as_deref(),
+            )
+        } else if vegeonly {
+            vegetation::makevege_reusing_points(
+                fs,
+                config,
+                tmpfolder,
+                None,
+                retained_points.as_deref(),
+            )
         } else {
             vegetation::makevege(fs, config, tmpfolder)
         };

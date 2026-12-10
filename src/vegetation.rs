@@ -14,7 +14,7 @@ use crate::constants::{PX_PER_M, RATIO_EPSILON};
 use crate::io::bytes::FromToBytes;
 use crate::io::fs::FileSystem;
 use crate::io::heightmap::HeightMap;
-use crate::io::xyz::XyzInternalReader;
+use crate::io::xyz::{XyzInternalReader, XyzRecord};
 use crate::palette::{Palette, PaletteColorEnum, PalettedImage};
 use crate::vec2d::Vec2D;
 
@@ -77,7 +77,7 @@ pub fn makevege(
     config: &Config,
     tmpfolder: &Path,
 ) -> Result<(), Box<dyn Error>> {
-    makevege_impl(fs, config, tmpfolder, false, None)
+    makevege_impl(fs, config, tmpfolder, false, None, None)
 }
 
 pub(crate) fn makevege_with_water(
@@ -85,8 +85,115 @@ pub(crate) fn makevege_with_water(
     config: &Config,
     tmpfolder: &Path,
     heightmap: Option<&HeightMap>,
+    points: Option<&[XyzRecord]>,
 ) -> Result<(), Box<dyn Error>> {
-    makevege_impl(fs, config, tmpfolder, true, heightmap)
+    makevege_impl(fs, config, tmpfolder, true, heightmap, points)
+}
+
+pub(crate) fn makevege_reusing_points(
+    fs: &impl FileSystem,
+    config: &Config,
+    tmpfolder: &Path,
+    heightmap: Option<&HeightMap>,
+    points: Option<&[XyzRecord]>,
+) -> Result<(), Box<dyn Error>> {
+    makevege_impl(fs, config, tmpfolder, false, heightmap, points)
+}
+
+fn visit_points(
+    fs: &impl FileSystem,
+    path: &Path,
+    stored: Option<&[XyzRecord]>,
+    mut visit: impl FnMut(&XyzRecord),
+) -> Result<(), Box<dyn Error>> {
+    if let Some(points) = stored {
+        points.iter().for_each(visit);
+        return Ok(());
+    }
+    let mut reader = XyzInternalReader::new(fs.open(path)?)?;
+    while let Some(chunk) = reader.next_chunk()? {
+        chunk.iter().for_each(&mut visit);
+    }
+    Ok(())
+}
+
+/// Water counts for the 3 m cells. A dense grid avoids a hash lookup per point
+/// on a normal sheet; cells outside that grid stay in the map.
+struct WaterCounts {
+    dense: Option<Vec<(u32, u32)>>,
+    width: usize,
+    overflow: FxHashMap<(i64, i64), (u32, u32)>,
+}
+
+impl WaterCounts {
+    fn new(columns: usize, rows: usize) -> Self {
+        let Some(width) = columns.checked_add(1) else {
+            return Self::overflow_only();
+        };
+        let Some(height) = rows.checked_add(1) else {
+            return Self::overflow_only();
+        };
+        let dense = width
+            .checked_mul(height)
+            .filter(|cells| *cells <= 4_000_000)
+            .map(|cells| vec![(0u32, 0u32); cells]);
+        Self {
+            dense,
+            width,
+            overflow: FxHashMap::default(),
+        }
+    }
+
+    fn overflow_only() -> Self {
+        Self {
+            dense: None,
+            width: 0,
+            overflow: FxHashMap::default(),
+        }
+    }
+
+    fn add(&mut self, x: i64, y: i64, water: bool) {
+        if let Some(dense) = &mut self.dense
+            && x >= 0
+            && y >= 0
+            && self.width > 0
+        {
+            let (column, row) = (x as usize, y as usize);
+            let height = dense.len() / self.width;
+            if column < self.width && row < height {
+                let cell = &mut dense[row * self.width + column];
+                cell.1 += 1;
+                if water {
+                    cell.0 += 1;
+                }
+                return;
+            }
+        }
+        let counts = self.overflow.entry((x, y)).or_insert((0, 0));
+        counts.1 += 1;
+        if water {
+            counts.0 += 1;
+        }
+    }
+
+    fn into_cells(self) -> FxHashMap<(i64, i64), (u32, u32)> {
+        let mut cells = self.overflow;
+        let Some(dense) = self.dense else {
+            return cells;
+        };
+        if self.width == 0 {
+            return cells;
+        }
+        for (index, (water, total)) in dense.into_iter().enumerate() {
+            if water > 0 {
+                cells.insert(
+                    ((index % self.width) as i64, (index / self.width) as i64),
+                    (water, total),
+                );
+            }
+        }
+        cells
+    }
 }
 
 fn makevege_impl(
@@ -95,6 +202,7 @@ fn makevege_impl(
     tmpfolder: &Path,
     collect_water: bool,
     heightmap: Option<&HeightMap>,
+    points: Option<&[XyzRecord]>,
 ) -> Result<(), Box<dyn Error>> {
     info!("Generating vegetation...");
 
@@ -160,52 +268,48 @@ fn makevege_impl(
     let mut noyhit = Vec2D::new(w_3, h_3, 0_u32); // 3.0
 
     let mut i = 0;
-    let mut water_cells = collect_water.then(FxHashMap::<(i64, i64), (u32, u32)>::default);
-    let mut reader = XyzInternalReader::new(fs.open(&xyz_file_in)?)?;
-    while let Some(chunk) = reader.next_chunk()? {
-        for r in chunk {
-            if let Some(cells) = &mut water_cells {
-                let cell = (((r.x - xmin) / 3.0) as i64, ((ymax - r.y) / 3.0) as i64);
-                let counts = cells.entry(cell).or_insert((0, 0));
-                counts.1 += 1;
-                if r.classification == config.water_class {
-                    counts.0 += 1;
-                }
-            }
-            if vegethin == 0 || ((i + 1) as u32).is_multiple_of(vegethin) {
-                let x: f64 = r.x;
-                let y: f64 = r.y;
-                let h: f64 = r.z as f64;
-                let r3 = r.classification;
-                let r4 = r.number_of_returns;
-                let r5 = r.return_number;
-
-                let xx = ((x - xmin) / block) as usize;
-                let yy = ((y - ymin) / block) as usize;
-                let t = &mut top[(xx, yy)];
-                if h > *t {
-                    *t = h;
-                }
-                let xx = ((x - xmin) / 3.0) as usize;
-                let yy = ((y - ymin) / 3.0) as usize;
-
-                if r3 == 2
-                    || h < yellowheight
-                        + xyz[(((x - xmin) / size) as usize, ((y - ymin) / size) as usize)]
-                {
-                    yhit[(xx, yy)] += 1;
-                } else if r4 == 1 && r5 == 1 {
-                    noyhit[(xx, yy)] += yellowfirstlast;
-                } else {
-                    noyhit[(xx, yy)] += 1;
-                }
-            }
-
-            i += 1;
+    let mut water_cells = collect_water.then(|| WaterCounts::new(w_3, h_3));
+    visit_points(fs, &xyz_file_in, points, |r| {
+        if let Some(cells) = &mut water_cells {
+            cells.add(
+                ((r.x - xmin) / 3.0) as i64,
+                ((ymax - r.y) / 3.0) as i64,
+                r.classification == config.water_class,
+            );
         }
-    }
+        if vegethin == 0 || ((i + 1) as u32).is_multiple_of(vegethin) {
+            let x: f64 = r.x;
+            let y: f64 = r.y;
+            let h: f64 = r.z as f64;
+            let r3 = r.classification;
+            let r4 = r.number_of_returns;
+            let r5 = r.return_number;
+
+            let xx = ((x - xmin) / block) as usize;
+            let yy = ((y - ymin) / block) as usize;
+            let t = &mut top[(xx, yy)];
+            if h > *t {
+                *t = h;
+            }
+            let xx = ((x - xmin) / 3.0) as usize;
+            let yy = ((y - ymin) / 3.0) as usize;
+
+            if r3 == 2
+                || h < yellowheight
+                    + xyz[(((x - xmin) / size) as usize, ((y - ymin) / size) as usize)]
+            {
+                yhit[(xx, yy)] += 1;
+            } else if r4 == 1 && r5 == 1 {
+                noyhit[(xx, yy)] += yellowfirstlast;
+            } else {
+                noyhit[(xx, yy)] += 1;
+            }
+        }
+
+        i += 1;
+    })?;
     if let Some(cells) = water_cells {
-        write_water_cells(fs, tmpfolder, cells)?;
+        write_water_cells(fs, tmpfolder, cells.into_cells())?;
     }
     // rebind the variables to be non-mut for the rest of the function
     let (top, yhit, noyhit) = (top, yhit, noyhit);
@@ -228,111 +332,108 @@ fn makevege_impl(
     let mut ug = Vec2D::new(w_block_step, h_block_step, UggItem::default()); // block / step
 
     let mut i = 0;
-    let mut reader = XyzInternalReader::new(fs.open(&xyz_file_in)?)?;
-    while let Some(chunk) = reader.next_chunk()? {
-        for r in chunk {
-            if vegethin == 0 || ((i + 1) as u32).is_multiple_of(vegethin) {
-                let x: f64 = r.x;
-                let y: f64 = r.y;
-                let h: f64 = r.z as f64 - zoffset;
-                let r3 = r.classification;
-                let r4 = r.number_of_returns;
-                let r5 = r.return_number;
+    visit_points(fs, &xyz_file_in, points, |r| {
+        if vegethin == 0 || ((i + 1) as u32).is_multiple_of(vegethin) {
+            let x: f64 = r.x;
+            let y: f64 = r.y;
+            let h: f64 = r.z as f64 - zoffset;
+            let r3 = r.classification;
+            let r4 = r.number_of_returns;
+            let r5 = r.return_number;
 
-                if r5 == 1 {
-                    let xx = ((x - xmin) / block) as usize;
-                    let yy = ((y - ymin) / block) as usize;
-                    firsthit[(xx, yy)] += 1;
-                }
-
-                // linear interpolation of the height at the point based on the surrpoinding cells in the heightmap
-                let thelele = {
-                    let xx = ((x - xmin) / size) as usize;
-                    let yy = ((y - ymin) / size) as usize;
-
-                    let a = xyz[(xx, yy)];
-
-                    // if we are on the edge, simply extend the values
-                    let (b, c, d) = if xx < xyz.width() - 1 && yy < xyz.height() - 1 {
-                        // inside, take all values
-                        (xyz[(xx + 1, yy)], xyz[(xx, yy + 1)], xyz[(xx + 1, yy + 1)])
-                    } else if xx < xyz.width() - 1 {
-                        // on bottom edge, extend downwards
-                        (xyz[(xx + 1, yy)], a, a)
-                    } else if yy < xyz.height() - 1 {
-                        // on right edge, extend to the right
-                        (a, xyz[(xx, yy + 1)], a)
-                    } else {
-                        // in corner, use this height for all
-                        (a, a, a)
-                    };
-
-                    let distx = (x - xmin) / size - xx as f64;
-                    let disty = (y - ymin) / size - yy as f64;
-
-                    // linear interpolation of the elevation at the point
-                    let ab = a * (1.0 - distx) + b * distx;
-                    let cd = c * (1.0 - distx) + d * distx;
-                    ab * (1.0 - disty) + cd * disty
-                };
-
-                let xx = ((x - xmin) / block / (step as f64)) as usize;
-                let yy = ((y - ymin) / block / (step as f64)) as usize;
-                let hh = h - thelele;
-                let ug_entry = &mut ug[(xx, yy)];
-                if hh <= 1.2 {
-                    if r3 == 2 {
-                        ug_entry.ugg += 1.0;
-                    } else if hh > 0.25 {
-                        ug_entry.ug += 1;
-                    } else {
-                        ug_entry.ugg += 1.0;
-                    }
-                } else {
-                    ug_entry.ugg += 0.05;
-                }
-
+            if r5 == 1 {
                 let xx = ((x - xmin) / block) as usize;
                 let yy = ((y - ymin) / block) as usize;
-                if r3 == 2 || greenground >= hh {
-                    if r4 == 1 && r5 == 1 {
-                        ghit[(xx, yy)] += firstandlastreturnasground;
-                    } else {
-                        ghit[(xx, yy)] += 1;
-                    }
-                } else {
-                    let mut last = 1.0;
-                    if r4 == r5 {
-                        last = lastfactor;
-                        if hh < 5.0 {
-                            last = firstandlastfactor;
-                        }
-                    }
-
-                    // NOTE: the use of top here means that we cannot combine the two processing loops into one
-                    let top_val = top[(xx, yy)];
-                    for &Zone {
-                        low,
-                        high,
-                        roof,
-                        factor,
-                    } in config.zones.iter()
-                    {
-                        if hh >= low && hh < high && top_val - thelele < roof {
-                            greenhit[(xx, yy)] += (factor * last) as f32;
-                            break;
-                        }
-                    }
-
-                    if greenhigh < hh {
-                        highit[(xx, yy)] += 1;
-                    }
-                }
+                firsthit[(xx, yy)] += 1;
             }
 
-            i += 1;
+            // linear interpolation of the height at the point based on the surrpoinding cells in the heightmap
+            let thelele = {
+                let xx = ((x - xmin) / size) as usize;
+                let yy = ((y - ymin) / size) as usize;
+
+                let a = xyz[(xx, yy)];
+
+                // if we are on the edge, simply extend the values
+                let (b, c, d) = if xx < xyz.width() - 1 && yy < xyz.height() - 1 {
+                    // inside, take all values
+                    (xyz[(xx + 1, yy)], xyz[(xx, yy + 1)], xyz[(xx + 1, yy + 1)])
+                } else if xx < xyz.width() - 1 {
+                    // on bottom edge, extend downwards
+                    (xyz[(xx + 1, yy)], a, a)
+                } else if yy < xyz.height() - 1 {
+                    // on right edge, extend to the right
+                    (a, xyz[(xx, yy + 1)], a)
+                } else {
+                    // in corner, use this height for all
+                    (a, a, a)
+                };
+
+                let distx = (x - xmin) / size - xx as f64;
+                let disty = (y - ymin) / size - yy as f64;
+
+                // linear interpolation of the elevation at the point
+                let ab = a * (1.0 - distx) + b * distx;
+                let cd = c * (1.0 - distx) + d * distx;
+                ab * (1.0 - disty) + cd * disty
+            };
+
+            let xx = ((x - xmin) / block / (step as f64)) as usize;
+            let yy = ((y - ymin) / block / (step as f64)) as usize;
+            let hh = h - thelele;
+            let ug_entry = &mut ug[(xx, yy)];
+            if hh <= 1.2 {
+                if r3 == 2 {
+                    ug_entry.ugg += 1.0;
+                } else if hh > 0.25 {
+                    ug_entry.ug += 1;
+                } else {
+                    ug_entry.ugg += 1.0;
+                }
+            } else {
+                ug_entry.ugg += 0.05;
+            }
+
+            let xx = ((x - xmin) / block) as usize;
+            let yy = ((y - ymin) / block) as usize;
+            if r3 == 2 || greenground >= hh {
+                if r4 == 1 && r5 == 1 {
+                    ghit[(xx, yy)] += firstandlastreturnasground;
+                } else {
+                    ghit[(xx, yy)] += 1;
+                }
+            } else {
+                let mut last = 1.0;
+                if r4 == r5 {
+                    last = lastfactor;
+                    if hh < 5.0 {
+                        last = firstandlastfactor;
+                    }
+                }
+
+                // NOTE: the use of top here means that we cannot combine the two processing loops into one
+                let top_val = top[(xx, yy)];
+                for &Zone {
+                    low,
+                    high,
+                    roof,
+                    factor,
+                } in config.zones.iter()
+                {
+                    if hh >= low && hh < high && top_val - thelele < roof {
+                        greenhit[(xx, yy)] += (factor * last) as f32;
+                        break;
+                    }
+                }
+
+                if greenhigh < hh {
+                    highit[(xx, yy)] += 1;
+                }
+            }
         }
-    }
+
+        i += 1;
+    })?;
     // rebind the variables to be non-mut for the rest of the function
     let (firsthit, ug, ghit, greenhit, highit) = (firsthit, ug, ghit, greenhit, highit);
 
@@ -601,28 +702,25 @@ fn makevege_impl(
     let buildings = config.buildings;
     let water = config.water;
     if buildings > 0 || water > 0 {
-        let mut reader = XyzInternalReader::new(fs.open(&xyz_file_in)?)?;
-        while let Some(chunk) = reader.next_chunk()? {
-            for r in chunk {
-                let (x, y) = (r.x, r.y);
-                let c: u8 = r.classification;
+        visit_points(fs, &xyz_file_in, points, |r| {
+            let (x, y) = (r.x, r.y);
+            let c: u8 = r.classification;
 
-                if c == buildings {
-                    draw_filled_rect_mut(
-                        &mut imgwater,
-                        Rect::at((x - xmin) as i32 - 1, (ymax - y) as i32 - 1).of_size(3, 3),
-                        PaletteColorEnum::Black.to_color(),
-                    );
-                }
-                if c == water {
-                    draw_filled_rect_mut(
-                        &mut imgwater,
-                        Rect::at((x - xmin) as i32 - 1, (ymax - y) as i32 - 1).of_size(3, 3),
-                        PaletteColorEnum::Blue.to_color(),
-                    );
-                }
+            if c == buildings {
+                draw_filled_rect_mut(
+                    &mut imgwater,
+                    Rect::at((x - xmin) as i32 - 1, (ymax - y) as i32 - 1).of_size(3, 3),
+                    PaletteColorEnum::Black.to_color(),
+                );
             }
-        }
+            if c == water {
+                draw_filled_rect_mut(
+                    &mut imgwater,
+                    Rect::at((x - xmin) as i32 - 1, (ymax - y) as i32 - 1).of_size(3, 3),
+                    PaletteColorEnum::Blue.to_color(),
+                );
+            }
+        })?;
     }
 
     for (x, y, hh) in hmap.iter() {
@@ -840,9 +938,7 @@ mod tests {
                 scale: 3.0,
                 grid: Vec2D::new(60, 72, 0.0),
             };
-            heightmap
-                .to_file(&fs, folder.join("xyz2.hmap"))
-                .unwrap();
+            heightmap.to_file(&fs, folder.join("xyz2.hmap")).unwrap();
             let mut config = Config::load_or_create_default().unwrap();
             config.vegeonly = true;
             config.vector_output = true;
@@ -850,23 +946,22 @@ mod tests {
             config.vege_bitmode = bitmode;
             config.vegethin = 3;
             config.water_class = 9;
+            let records = [(0.0, 0.0, 9), (0.1, 0.1, 2), (3.0, 3.0, 1), (3.1, 3.1, 9)].map(
+                |(x, y, class)| XyzRecord {
+                    x,
+                    y,
+                    z: 0.5,
+                    classification: class,
+                    number_of_returns: 1,
+                    return_number: 1,
+                    ..Default::default()
+                },
+            );
             let mut writer =
                 XyzInternalWriter::new(fs.create(folder.join("xyztemp.xyz.bin")).unwrap());
-            for (x, y, class) in [(0.0, 0.0, 9), (0.1, 0.1, 2), (3.0, 3.0, 1), (3.1, 3.1, 9)] {
-                writer
-                    .write_records(&[XyzRecord {
-                        x,
-                        y,
-                        z: 0.5,
-                        classification: class,
-                        number_of_returns: 1,
-                        return_number: 1,
-                        ..Default::default()
-                    }])
-                    .unwrap();
-            }
+            writer.write_records(&records).unwrap();
             drop(writer.finish().unwrap());
-            makevege_with_water(&fs, &config, folder, None).unwrap();
+            makevege_with_water(&fs, &config, folder, None, None).unwrap();
             let combined = fs.read_to_string(folder.join("water.txt")).unwrap();
             assert!(!combined.is_empty());
             watercells(&fs, &config, folder).unwrap();
@@ -877,7 +972,7 @@ mod tests {
             let expected_image = fs.read_image_png(folder.join("vegetation.png")).unwrap();
             let expected_pgw = fs.read_to_string(folder.join("vegetation.pgw")).unwrap();
             fs.remove_file(folder.join("xyz2.hmap")).unwrap();
-            makevege_with_water(&fs, &config, folder, Some(&heightmap)).unwrap();
+            makevege_with_water(&fs, &config, folder, Some(&heightmap), None).unwrap();
             assert_eq!(
                 expected_image,
                 fs.read_image_png(folder.join("vegetation.png")).unwrap()
@@ -886,7 +981,19 @@ mod tests {
                 expected_pgw,
                 fs.read_to_string(folder.join("vegetation.pgw")).unwrap()
             );
-            assert_eq!(combined, fs.read_to_string(folder.join("water.txt")).unwrap());
+            assert_eq!(
+                combined,
+                fs.read_to_string(folder.join("water.txt")).unwrap()
+            );
+            makevege_with_water(&fs, &config, folder, Some(&heightmap), Some(&records)).unwrap();
+            assert_eq!(
+                expected_image,
+                fs.read_image_png(folder.join("vegetation.png")).unwrap()
+            );
+            assert_eq!(
+                combined,
+                fs.read_to_string(folder.join("water.txt")).unwrap()
+            );
         }
     }
 
