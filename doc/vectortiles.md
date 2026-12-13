@@ -42,7 +42,7 @@ For a split classification batch, use `batch-targets <filename-list>` with `batc
 | Option | Meaning |
 |---|---|
 | `--no-tile-files` | write only `map.pmtiles` and `metadata.json`, not `tiles/z/x/y.pbf` |
-| `--threads N` | threads of the vegetation polygons (default 2, 0 = all cores, 1 = one); the output is byte-identical for every N |
+| `--threads N` | threads for vegetation polygons and MVT encoding (default 2, 0 = all cores, 1 = one); tiles are written in visit order, so the output is byte-identical for every N |
 | `--crs <name>` | the coordinate system of the runs, **any projected CRS in metres** (default `tm35fin`): an EPSG code (`3067`, `EPSG:25832`), a UTM zone (`utm33n`, `utm35s`, `etrs89utm32`), `tm35fin`, `sweref99tm` or a PROJ string (`"+proj=utm +zone=33 +ellps=GRS80 +units=m"`); see below |
 | `--overview-zoom N\|none` | a lighter, simplified zoom N below z14 (default 13); `none` = only z14 |
 | `--grid-alignment 1\|3` | align mosaic edges to source CRS multiples of this many metres (default 1). Use 3 for a shared 3 m block grid across builds |
@@ -61,7 +61,7 @@ The component index, masks of individual connected areas, and generated vector f
 
 For example, `--tile-owner 13/7274/3225 --grid-alignment 3` writes that z13 tile and its z14 children. Ownership restricts the output after polygon generation; each invocation still reads and polygonises all supplied sheets. Callers that split work are responsible for choosing surrounding context and validating seams.
 
-The tile writer visits the selected tiles in Hilbert order. It queries feature bounds and scan-year bounds for each tile and releases that tile's feature references before continuing.
+The tile writer lists the selected tiles in Hilbert order, encodes their MVT in parallel, and writes the archive in that same order. Feature references for one zoom stay allocated until that zoom's tiles are written.
 
 `map.pmtiles` is written to a temporary file in the output directory. The writer flushes and syncs the file before replacing the destination. Tile data is also spooled to a temporary file, so allow disk space for the spool, the archive being written, and any previous archive.
 `metadata.json` is published separately after the archive. Optional `tiles/z/x/y.pbf` files are written during processing. Use a fresh output directory per build when publishing these files as a set.

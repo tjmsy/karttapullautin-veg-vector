@@ -5,6 +5,7 @@ use super::mvt::{self, EXTENT, Layer, Point};
 use super::pmtiles::tile_id;
 use super::project::MERCATOR_ORIGIN;
 use geo::{BooleanOps, Coord, LineString, Polygon};
+use rayon::prelude::*;
 
 /// How far a tile's geometry runs past its edge, in tile units
 pub const BUFFER_UNITS: f64 = 64.0;
@@ -340,6 +341,75 @@ pub(super) fn visit_tiles<E>(
 
     let tree = rstar::RTree::bulk_load(ranges);
     walk(&tree, zoom, root.zoom, root.x, root.y, &mut visit)
+}
+
+pub(super) struct EncodedTile {
+    pub id: u64,
+    pub x: u32,
+    pub y: u32,
+    pub bytes: Vec<u8>,
+    pub counts: LayerCounts,
+}
+
+struct PendingTile {
+    id: u64,
+    x: u32,
+    y: u32,
+    refs: TileRefs,
+    years: Option<(u16, u16)>,
+}
+
+/// Encode every visited tile. `threads` is the same pool size as polygon
+/// generation (0 = all cores). Results stay in visit order, so a later
+/// sequential write matches the single-thread archive.
+pub(super) fn encode_tiles(
+    builder: &TileBuilder,
+    zoom: u8,
+    owner: Option<TileOwner>,
+    threads: usize,
+    years: &rstar::RTree<TileRange<u16>>,
+) -> anyhow::Result<Vec<EncodedTile>> {
+    let mut pending = Vec::new();
+    visit_tiles(builder.features, zoom, owner, |id, x, y, refs| {
+        pending.push(PendingTile {
+            id,
+            x,
+            y,
+            refs: refs.clone(),
+            years: scan_years_at(years, x, y),
+        });
+        Ok::<(), std::convert::Infallible>(())
+    })
+    .unwrap();
+    if pending.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .map_err(|error| anyhow::anyhow!("tile thread pool: {error}"))?;
+    Ok(pool.install(|| {
+        pending
+            .par_iter()
+            .filter_map(|tile| {
+                let mut counts = LayerCounts::default();
+                let bytes = builder.build_with_years(
+                    tile.x,
+                    tile.y,
+                    &tile.refs,
+                    &mut counts,
+                    tile.years,
+                )?;
+                Some(EncodedTile {
+                    id: tile.id,
+                    x: tile.x,
+                    y: tile.y,
+                    bytes,
+                    counts,
+                })
+            })
+            .collect()
+    }))
 }
 
 /// The tiles that have anything in them, in tile ID order.
@@ -791,6 +861,45 @@ mod tests {
             3
         );
         assert!(clean_ring(vec![(0, 0), (5, 0), (10, 0)], true).is_none());
+    }
+
+    #[test]
+    fn parallel_tile_bytes_match_the_serial_encoding() {
+        let zoom = 4;
+        let mut features = Features::default();
+        for i in 0..8u32 {
+            let tile = tile_rect(zoom, i, i % 3);
+            let size = tile_size(zoom);
+            let bounds = Rect {
+                minx: tile.minx + 10.0,
+                miny: tile.miny + 10.0,
+                maxx: tile.minx + size * 0.4,
+                maxy: tile.miny + size * 0.4,
+            };
+            features.vegetation.push(PolygonFeature {
+                polygon: bounds.polygon(),
+                props: Vec::new(),
+            });
+        }
+        let builder = TileBuilder {
+            features: &features,
+            zoom,
+            years: None,
+        };
+        let years = rstar::RTree::new();
+        let serial = encode_tiles(&builder, zoom, None, 1, &years).unwrap();
+        assert!(serial.len() >= 2);
+        for threads in [0, 4] {
+            let parallel = encode_tiles(&builder, zoom, None, threads, &years).unwrap();
+            assert_eq!(parallel.len(), serial.len());
+            for (left, right) in serial.iter().zip(&parallel) {
+                assert_eq!(left.id, right.id);
+                assert_eq!(left.x, right.x);
+                assert_eq!(left.y, right.y);
+                assert_eq!(left.bytes, right.bytes);
+                assert_eq!(left.counts.0, right.counts.0);
+            }
+        }
     }
 
     #[test]

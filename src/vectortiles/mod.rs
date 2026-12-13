@@ -30,7 +30,7 @@ pub struct BuildOptions {
     pub overview_zoom: Option<u8>,
     /// also write every tile as `<out>/tiles/<z>/<x>/<y>.pbf`
     pub tile_files: bool,
-    /// threads for the vegetation polygons, 0 = all cores
+    /// threads for vegetation polygons and tile encoding, 0 = all cores
     pub threads: usize,
     /// the coordinate system of the pullautin output
     pub crs: project::Crs,
@@ -290,26 +290,16 @@ pub fn build(runs: &Path, out_dir: &Path, options: &BuildOptions) -> anyhow::Res
             zoom: *z,
             years: None,
         };
-        let mut counts = tiler::LayerCounts::default();
-        tiler::visit_tiles(
-            lighter,
+        let counts = write_encoded_tiles(
+            &mut writer,
+            out_dir,
+            options,
+            &builder,
             *z,
-            options.tile_owner,
-            |id, tx, ty, refs| -> anyhow::Result<()> {
-                let Some(bytes) = builder.build_with_years(
-                    tx,
-                    ty,
-                    refs,
-                    &mut counts,
-                    tiler::scan_years_at(&years, tx, ty),
-                ) else {
-                    return Ok(());
-                };
-                writer.write_tile(id, &bytes)?;
-                write_tile_file(out_dir, options, *z, tx, ty, &bytes)?;
+            &years,
+            |tile| {
                 stats.overview_tiles += 1;
-                stats.overview_bytes += bytes.len();
-                Ok(())
+                stats.overview_bytes += tile.bytes.len();
             },
         )?;
         info!(
@@ -333,29 +323,25 @@ pub fn build(runs: &Path, out_dir: &Path, options: &BuildOptions) -> anyhow::Res
         zoom: options.zoom,
         years: None,
     };
-    tiler::visit_tiles(
-        &features,
+    let counts = write_encoded_tiles(
+        &mut writer,
+        out_dir,
+        options,
+        &builder,
         options.zoom,
-        options.tile_owner,
-        |id, tx, ty, refs| -> anyhow::Result<()> {
-            let Some(bytes) = builder.build_with_years(
-                tx,
-                ty,
-                refs,
-                &mut stats.layer_counts,
-                tiler::scan_years_at(&years, tx, ty),
-            ) else {
-                return Ok(());
-            };
-            writer.write_tile(id, &bytes)?;
-            write_tile_file(out_dir, options, options.zoom, tx, ty, &bytes)?;
+        &years,
+        |tile| {
             stats.tiles += 1;
-            stats.tile_bytes += bytes.len();
-            (min_x, min_y, max_x, max_y) =
-                (min_x.min(tx), min_y.min(ty), max_x.max(tx), max_y.max(ty));
-            Ok(())
+            stats.tile_bytes += tile.bytes.len();
+            (min_x, min_y, max_x, max_y) = (
+                min_x.min(tile.x),
+                min_y.min(tile.y),
+                max_x.max(tile.x),
+                max_y.max(tile.y),
+            );
         },
     )?;
+    stats.layer_counts = counts;
     anyhow::ensure!(stats.tiles > 0, "no tiles: the sheets hold no features");
 
     finish_archive(
@@ -374,6 +360,28 @@ pub fn build(runs: &Path, out_dir: &Path, options: &BuildOptions) -> anyhow::Res
         started.elapsed()
     );
     Ok(stats)
+}
+
+fn write_encoded_tiles(
+    writer: &mut pmtiles::PmtilesWriter,
+    out_dir: &Path,
+    options: &BuildOptions,
+    builder: &TileBuilder,
+    zoom: u8,
+    years: &rstar::RTree<tiler::TileRange<u16>>,
+    mut accept: impl FnMut(&tiler::EncodedTile),
+) -> anyhow::Result<tiler::LayerCounts> {
+    let encoded = tiler::encode_tiles(builder, zoom, options.tile_owner, options.threads, years)?;
+    let mut counts = tiler::LayerCounts::default();
+    for tile in &encoded {
+        for (total, count) in counts.0.iter_mut().zip(tile.counts.0) {
+            *total += count;
+        }
+        writer.write_tile(tile.id, &tile.bytes)?;
+        write_tile_file(out_dir, options, zoom, tile.x, tile.y, &tile.bytes)?;
+        accept(tile);
+    }
+    Ok(counts)
 }
 
 fn finish_archive(

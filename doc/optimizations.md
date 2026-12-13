@@ -46,7 +46,7 @@ morphology, connected areas, contour tracing), `vegetation.rs`, `tiler.rs` (tile
 (PMTiles v3, tile data streamed to a temporary file). The module is excluded from wasm builds. Nine sheets take 5.3 s and 313 MB; the whole chain (pullauta on nine sheets 69 s, then the tiles) 74 s.
 
 - **Threads.** The vegetation polygons run in a `rayon` pool in three phases (tracing/smoothing/union per area, clipping to the parent by nesting depth, simplification and projection), collected in
-  the original order, so **the output is byte-identical for every `--threads`** (default 2, 0 = all cores): 1 thread 5.50 s / 369 MB, 2 threads 4.26 s, 4 threads 3.89 s, 8 cores 3.82 s / 472 MB.
+  the original order. The same `--threads` pool then encodes that zoom's MVT tiles and the writer emits them in visit order, so **the output is byte-identical for every `--threads`** (default 2, 0 = all cores): 1 thread 5.50 s / 369 MB, 2 threads 4.26 s, 4 threads 3.89 s, 8 cores 3.82 s / 472 MB. The timings above are from before parallel tile encoding.
 - **Clipping to the parent** with the `geo` crate is slow for a large parent (a forest with thousands of clearings) with thousands of children: a block of 10 sheets took 125 s. A child is not clipped when the
   parent has more than 4000 points or the child is more than 3σ from the parent's edge in the raster (it can protrude at most by the distance the smoothing moves the outline): 146 s → 28 s on one thread,
   the vegetation area changed by 0.0002 %.
