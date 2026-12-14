@@ -9,7 +9,7 @@ use crate::constants::{CONTOUR_CORNER_SNAP_M, ELEVATION_SNAP_M};
 use crate::geometry::{BinaryDxf, Bounds, Classification, Point2, Polylines};
 use crate::io::fs::FileSystem;
 use crate::io::heightmap::{HeightMap, snap_off_contour};
-use crate::io::xyz::{XyzInternalReader, XyzRecord};
+use crate::io::xyz::{PointRecords, XyzInternalReader, XyzRecord};
 use crate::vec2d::Vec2D;
 
 #[derive(Clone, Copy, Debug)]
@@ -188,7 +188,7 @@ pub fn xyz2heightmap(
 /// Heightmap from points already in memory. `bounds` is the same extent the file reader would use.
 pub(crate) fn heightmap_from_points(
     config: &Config,
-    points: &[XyzRecord],
+    points: PointRecords<'_>,
     bounds: Option<PointBounds>,
 ) -> Result<HeightMap, Box<dyn Error>> {
     let scale = 2.0 * config.scalefactor;
@@ -213,7 +213,7 @@ pub(crate) fn heightmap_from_points(
         }
         None => {
             let mut scanned = PointBounds::default();
-            for record in points {
+            for record in points.iter() {
                 scanned.add(record.x, record.y, record.z);
             }
             if scanned.invalid {
@@ -235,7 +235,7 @@ pub(crate) fn heightmap_from_points(
         return Err(anyhow::anyhow!("point cloud contains no points").into());
     }
     let mut ground = GroundAccumulator::new(scale, xmin, xmax, ymin, ymax)?;
-    for record in points {
+    for record in points.iter() {
         ground.add(config.water_class, record)?;
     }
     Ok(ground.finish())
@@ -968,11 +968,17 @@ mod tests {
         .unwrap();
         assert_eq!(scan, prepared);
         assert_eq!(
-            contours::heightmap_from_points(&config, &points, Some(bounds)).unwrap(),
+            contours::heightmap_from_points(
+                &config,
+                contours::PointRecords::Slice(&points),
+                Some(bounds),
+            )
+            .unwrap(),
             scan
         );
         assert_eq!(
-            contours::heightmap_from_points(&config, &points, None).unwrap(),
+            contours::heightmap_from_points(&config, contours::PointRecords::Slice(&points), None)
+                .unwrap(),
             scan
         );
         bounds.add(f64::NAN, 0.0, 1.0);

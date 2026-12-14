@@ -8,6 +8,7 @@ pub struct Config {
     pub processes: u64,
     /// Number of threads used to route one decoded point chunk to its dependent tiles.
     pub extract_threads: usize,
+    pub batch_point_memory_bytes: usize,
 
     /// If true, use parallel decompression for LAZ files.
     pub laz_parallel: bool,
@@ -253,8 +254,17 @@ impl Config {
         if !(1..=64).contains(&extract_threads) {
             return Err("Value of `extract_threads` must be between 1 and 64".into());
         }
+        let batch_point_memory_bytes = parse_typed(gs, "batch_point_memory_mib", 0usize)?
+            .checked_mul(1024 * 1024)
+            .ok_or("Value of `batch_point_memory_mib` is too large")?;
         let experimental_use_in_memory_fs: bool =
             parse_bool(gs, "experimental_use_in_memory_fs", false)?;
+        if batch_point_memory_bytes > 0 && experimental_use_in_memory_fs {
+            return Err(
+                "batch_point_memory_mib cannot be combined with experimental_use_in_memory_fs"
+                    .into(),
+            );
+        }
 
         let lazfolder = gs.get("lazfolder").unwrap_or("").to_string();
         let batchoutfolder = gs.get("batchoutfolder").unwrap_or("").to_string();
@@ -450,6 +460,7 @@ impl Config {
             batch,
             processes,
             extract_threads,
+            batch_point_memory_bytes,
             output_dxf,
             laz_parallel,
             experimental_use_in_memory_fs,

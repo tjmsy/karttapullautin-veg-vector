@@ -13,7 +13,7 @@ use crate::config::{Config, Zone};
 use crate::constants::{PX_PER_M, RATIO_EPSILON};
 use crate::io::fs::FileSystem;
 use crate::io::heightmap::HeightMap;
-use crate::io::xyz::{XyzInternalReader, XyzRecord};
+use crate::io::xyz::{PointRecords, XyzInternalReader, XyzRecord};
 use crate::palette::{Palette, PaletteColorEnum, PalettedImage};
 use crate::vec2d::Vec2D;
 
@@ -37,7 +37,7 @@ pub(crate) fn watercells_from(
     let (x0, y0) = vegetation_corner(fs, tmpfolder)?;
     let (columns, rows) = water_grid_from_png(fs, tmpfolder);
     let mut counts = WaterCounts::new(columns, rows);
-    visit_points(fs, &tmpfolder.join("xyztemp.xyz.bin"), points, |record| {
+    visit_points(fs, &tmpfolder.join("xyztemp.xyz.bin"), points.map(PointRecords::Slice), |record| {
         let (x, y) = water_cell(record.x, record.y, x0, y0);
         counts.add(x, y, record.classification == config.water_class);
     })?;
@@ -150,7 +150,7 @@ pub(crate) fn makevege_with_water(
     config: &Config,
     tmpfolder: &Path,
     heightmap: Option<&HeightMap>,
-    points: Option<&[XyzRecord]>,
+    points: Option<PointRecords<'_>>,
 ) -> Result<(), Box<dyn Error>> {
     makevege_impl(fs, config, tmpfolder, true, heightmap, points)
 }
@@ -162,17 +162,23 @@ pub(crate) fn makevege_reusing_points(
     heightmap: Option<&HeightMap>,
     points: Option<&[XyzRecord]>,
 ) -> Result<(), Box<dyn Error>> {
-    makevege_impl(fs, config, tmpfolder, false, heightmap, points)
+    makevege_impl(fs, config, tmpfolder, false, heightmap, points.map(PointRecords::Slice))
 }
 
 fn visit_points(
     fs: &impl FileSystem,
     path: &Path,
-    stored: Option<&[XyzRecord]>,
+    stored: Option<PointRecords<'_>>,
     visit: impl FnMut(&XyzRecord),
 ) -> Result<(), Box<dyn Error>> {
-    crate::io::xyz::visit_slice_or(stored, || XyzInternalReader::new(fs.open(path)?), visit)
-        .map_err(|error| error.into())
+    match stored {
+        Some(points) => {
+            points.iter().for_each(visit);
+            Ok(())
+        }
+        None => crate::io::xyz::visit_slice_or(None, || XyzInternalReader::new(fs.open(path)?), visit)
+            .map_err(|error| error.into()),
+    }
 }
 
 /// Water counts for the 3 m cells. A dense grid avoids a hash lookup per point
@@ -263,7 +269,7 @@ fn makevege_impl(
     tmpfolder: &Path,
     collect_water: bool,
     heightmap: Option<&HeightMap>,
-    points: Option<&[XyzRecord]>,
+    points: Option<PointRecords<'_>>,
 ) -> Result<(), Box<dyn Error>> {
     info!("Generating vegetation...");
 
@@ -984,7 +990,7 @@ mod tests {
                 combined,
                 fs.read_to_string(folder.join("water.txt")).unwrap()
             );
-            makevege_with_water(&fs, &config, folder, Some(&heightmap), Some(&records)).unwrap();
+            makevege_with_water(&fs, &config, folder, Some(&heightmap), Some(PointRecords::Slice(&records))).unwrap();
             assert_eq!(
                 expected_image,
                 fs.read_image_png(folder.join("vegetation.png")).unwrap()

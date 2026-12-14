@@ -217,9 +217,16 @@ impl<T> Drop for Producer<T> {
     }
 }
 
-#[derive(Clone)]
 pub struct Consumer<T> {
     inner: Arc<Inner<T>>,
+}
+
+impl<T> Clone for Consumer<T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
 }
 
 impl<T> Consumer<T> {

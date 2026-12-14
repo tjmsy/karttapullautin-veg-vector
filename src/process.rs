@@ -26,6 +26,7 @@ use crate::constants::{
 use crate::contours;
 use crate::crop;
 use crate::io::fs::FileSystem;
+use crate::io::xyz::PointRecords;
 use crate::io::xyz::XyzInternalReader;
 use crate::io::xyz::XyzInternalWriter;
 use crate::io::xyz::XyzRecord;
@@ -42,27 +43,31 @@ use crate::util::Timing;
 use crate::util::read_lines_no_alloc;
 use crate::vegetation;
 
+mod staged_points;
+use staged_points::{PointBudget, PointStage, StagedPoints};
+
 // compute the number of elements we can buffer for 50MB of memory usage during LAZ -> XyzRecord conversion
 const LAZ_BUFFER_SIZE: usize =
     LAZ_BUFFER_MEMORY_BYTES / (size_of::<las::Point>() + size_of::<XyzRecord>());
 
-#[derive(Clone)]
 pub struct PreparedTile {
     tile: InputFileIndex,
     bounds: Option<contours::PointBounds>,
+    points: Option<StagedPoints>,
 }
 
 impl From<InputFileIndex> for PreparedTile {
     fn from(tile: InputFileIndex) -> Self {
-        Self { tile, bounds: None }
+        Self { tile, bounds: None, points: None }
     }
 }
 
 /// Optional tile-run inputs when the point cloud is already staged or scanned.
 #[derive(Default)]
-struct ProcessTileExtras {
+struct ProcessTileExtras<'a> {
     prepared_in_place: bool,
     bounds: Option<contours::PointBounds>,
+    points: Option<PointRecords<'a>>,
 }
 
 fn fan_out_unthinned(
@@ -104,6 +109,16 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Sync + Clone + 'static>
     zip_files: &[String],
     targets: Option<&[&str]>,
 ) -> anyhow::Result<()> {
+    let point_budget = if config.batch_point_memory_bytes > 0 {
+        anyhow::ensure!(
+            vegetation::vegetation_temp_is_reduced(&config)
+                && !config.cliffsonly && !config.contoursonly && !fs.keeps_files_in_memory(),
+            "batch_point_memory_mib requires a vegetation-only vector batch with reduced temporary output on the local filesystem"
+        );
+        Some(Arc::new(PointBudget::new(config.batch_point_memory_bytes)))
+    } else {
+        None
+    };
     // first unzip all zip files (if any) to a temporary folder, so that the threads can access the
     // shapefiles without having to worry about unzipping them in parallel
     let shapefiletmpdir = PathBuf::from("temp_shapefiles");
@@ -182,7 +197,7 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Sync + Clone + 'static>
     let extraction_result = (|| -> anyhow::Result<()> {
         let mut planner = plan.extract_once_planner();
 
-        let mut writers: HashMap<InputFileIndex, XyzInternalWriter<_>> = HashMap::default();
+        let mut writers: HashMap<InputFileIndex, PointStage<_>> = HashMap::default();
         let mut bounds_by_tile: HashMap<InputFileIndex, contours::PointBounds> = HashMap::default();
 
         let options = las::ReaderOptions::default().with_laz_parallelism(if config.laz_parallel {
@@ -365,17 +380,12 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Sync + Clone + 'static>
                                     let to_file = plan.get_input_file(*to_i);
                                     records_routed += routed_sets[index].len() as u64;
                                     let write_started = profile_extract.then(Instant::now);
+                                    let open = || fs.create(&to_file.staging_path);
                                     let writer = match writers.entry(*to_i) {
                                         Entry::Occupied(e) => e.into_mut(),
-                                        Entry::Vacant(e) => {
-                                            let writer = XyzInternalWriter::new(
-                                                fs.create(&to_file.staging_path)
-                                                    .context("Could not create output file")?,
-                                            );
-                                            e.insert(writer)
-                                        }
+                                        Entry::Vacant(e) => e.insert(PointStage::new(point_budget.as_ref(), open)?),
                                     };
-                                    writer.write_records(&routed_sets[index])?;
+                                    writer.append(&routed_sets[index], open)?;
                                     if let Some(started) = write_started {
                                         let elapsed = started.elapsed();
                                         write_time += elapsed;
@@ -433,20 +443,14 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Sync + Clone + 'static>
 
                                     // get or create the writer for this file
                                     let write_started = profile_extract.then(Instant::now);
+                                    let open = || fs.create(&to_file.staging_path);
                                     let writer = match writers.entry(to_i) {
                                         Entry::Occupied(e) => e.into_mut(),
-                                        Entry::Vacant(e) => {
-                                            let outfile = &to_file.staging_path;
-                                            let writer = XyzInternalWriter::new(
-                                                fs.create(outfile)
-                                                    .context("Could not create output file")?,
-                                            );
-                                            e.insert(writer)
-                                        }
+                                        Entry::Vacant(e) => e.insert(PointStage::new(point_budget.as_ref(), open)?),
                                     };
 
                                     // write all at once
-                                    writer.write_records(&records)?;
+                                    writer.append(&records, open)?;
                                     if let Some(started) = write_started {
                                         let elapsed = started.elapsed();
                                         write_time += elapsed;
@@ -480,14 +484,13 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Sync + Clone + 'static>
                         let finalize_started = profile_extract.then(Instant::now);
 
                         // make sure we close the file for this tile
-                        if let Some(mut w) = writers.remove(&tile) {
-                            w.finish().context("Could not finish writer")?;
-                        } else {
-                            anyhow::bail!("Internal error: missing writer for tile {tile:?}");
-                        };
+                        let points = writers.remove(&tile)
+                            .with_context(|| format!("Internal error: missing writer for tile {tile:?}"))?
+                            .finish().context("Could not finish staged tile")?;
+                        let in_memory = points.is_some();
                         let finalize_time = finalize_started.map(|started| started.elapsed());
                         let bounds = bounds_by_tile.remove(&tile).unwrap_or_default();
-                        let staging_bytes = profile_extract
+                        let staging_bytes = (profile_extract && !in_memory)
                             .then(|| fs.file_size(&plan.get_input_file(tile).staging_path))
                             .transpose()?;
 
@@ -497,6 +500,7 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Sync + Clone + 'static>
                         tx.push(PreparedTile {
                             tile,
                             bounds: Some(bounds),
+                            points,
                         });
                         if let Some(started) = finalize_started {
                             let payload_bytes = bounds.count as u64 * size_of::<XyzRecord>() as u64;
@@ -510,7 +514,7 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Sync + Clone + 'static>
                                 started.elapsed(),
                             );
                             info!(
-                                "[point cloud profile] stage input={:?} points={} payload_bytes={} limit_bytes={} over_limit={} write_us={} finalize_us={}",
+                                "[point cloud profile] stage input={:?} points={} payload_bytes={} limit_bytes={} over_limit={} write_us={} finalize_us={} in_memory={}",
                                 plan.get_input_file(tile).path,
                                 bounds.count,
                                 payload_bytes,
@@ -518,6 +522,7 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Sync + Clone + 'static>
                                 payload_bytes > contours::REUSABLE_POINT_MAX_BYTES,
                                 staged_write_time.remove(&tile).unwrap_or_default().as_micros(),
                                 finalize_time.unwrap_or_default().as_micros(),
+                                in_memory,
                             );
                         }
                     }
@@ -791,11 +796,12 @@ fn process_tile_inner(
     tmpfolder: &Path,
     input_file: &Path,
     skip_rendering: bool,
-    extras: ProcessTileExtras,
+    extras: ProcessTileExtras<'_>,
 ) -> anyhow::Result<()> {
     let ProcessTileExtras {
         prepared_in_place,
         bounds,
+        points: staged_points,
     } = extras;
     let mut timing = Timing::start_now("process_tile");
     fs.create_dir_all(tmpfolder)?;
@@ -823,7 +829,9 @@ fn process_tile_inner(
     let mut converted_bounds = None;
     let mut reused_points = ReusedPoints::new();
 
-    if filename.ends_with(".xyz") {
+    if staged_points.is_some() {
+        debug!("Using directly staged points");
+    } else if filename.ends_with(".xyz") {
         // if we are here we don't know if the file has at least 6 columns, but we assume that it is in the format
         // x y z classification number_of_returns return_number
 
@@ -975,7 +983,8 @@ fn process_tile_inner(
     }
 
     let point_bounds = bounds.or(converted_bounds);
-    let cloud = reused_points.into_vec();
+    let retained = reused_points.into_vec();
+    let cloud = staged_points.or_else(|| retained.as_deref().map(PointRecords::Slice));
     // Vegetation reads this copy when the points fit in memory. A reduced
     // vegetation run deletes the file afterwards, so it does not have to sit
     // beside the point vec through heightmap and vegetation generation.
@@ -983,7 +992,7 @@ fn process_tile_inner(
     {
         fs.remove_file(&target_file)?;
     }
-    let xyz_03 = if let Some(points) = cloud.as_deref() {
+    let xyz_03 = if let Some(points) = cloud {
         debug!(
             "Building ground heightmap from {} converted points",
             points.len()
@@ -1001,7 +1010,8 @@ fn process_tile_inner(
         .map_err(|error| anyhow::anyhow!(error.to_string()))?
     };
     // Contours do not read the cloud again. Drop it before that work.
-    let cloud = if contoursonly { None } else { cloud };
+    let retained = if contoursonly { None } else { retained };
+    let cloud = retained.as_deref();
     // Later stages read the grid in memory. The file is for cliffs, or for a temp
     // directory that actually keeps it.
     let save_heightmap = if vegeonly && config.vector_output {
@@ -1074,7 +1084,7 @@ fn process_tile_inner(
                     config,
                     tmpfolder,
                     Some(&xyz_03),
-                    cloud.as_deref(),
+                    staged_points.or_else(|| cloud.map(PointRecords::Slice)),
                 )
             } else {
                 vegetation::makevege_reusing_points(
@@ -1082,7 +1092,7 @@ fn process_tile_inner(
                     config,
                     tmpfolder,
                     Some(&xyz_03),
-                    cloud.as_deref(),
+                    cloud,
                 )
             };
             make_vegetation.map_err(|error| anyhow::anyhow!(error.to_string()))?;
@@ -1147,20 +1157,20 @@ fn process_tile_inner(
     if !cliffsonly && !contoursonly && !vegeonly {
         info!("Vegetation generation");
         timing.start_section("vegetation generation");
-        vegetation::makevege_reusing_points(fs, config, tmpfolder, None, cloud.as_deref())
+        vegetation::makevege_reusing_points(fs, config, tmpfolder, None, cloud)
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     }
 
     if !vegeonly && !contoursonly {
         info!("Cliff generation");
         timing.start_section("cliff generation");
-        cliffs::makecliffs_with_points(fs, config, tmpfolder, cloud.as_deref())
+        cliffs::makecliffs_with_points(fs, config, tmpfolder, cloud)
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     }
     if !vegeonly && !contoursonly && !cliffsonly && config.detectbuildings {
         info!("Detecting buildings");
         timing.start_section("detecting buildings");
-        blocks::blocks_with_points(fs, tmpfolder, cloud.as_deref())
+        blocks::blocks_with_points(fs, tmpfolder, cloud)
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     }
     if vegetation::vegetation_temp_is_reduced(config) {
@@ -1181,7 +1191,7 @@ fn process_tile_inner(
         render::draw_curves(fs, config, &mut img, tmpfolder, false, false)
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         timing.start_section("water cells");
-        vegetation::watercells_from(fs, config, tmpfolder, cloud.as_deref())
+        vegetation::watercells_from(fs, config, tmpfolder, cloud)
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         timing.start_section("dxf of the final layers");
         for name in ["out2", "formlines", "c2g", "c3g", "dotknolls"] {
@@ -1372,7 +1382,9 @@ pub fn batch_process<T: Into<PreparedTile>>(
                     file_to_process.staging_path.display(),
                     tmp_filename.display()
                 );
-                fs.rename(&file_to_process.staging_path, &tmp_filename)?;
+                if prepared.points.is_none() {
+                    fs.rename(&file_to_process.staging_path, &tmp_filename)?;
+                }
 
                 if !has_zip {
                     // Delete artifacts of a previous run where there would have been a zip
@@ -1398,6 +1410,7 @@ pub fn batch_process<T: Into<PreparedTile>>(
                         ProcessTileExtras {
                             prepared_in_place: true,
                             bounds: prepared.bounds,
+                            points: prepared.points.as_ref().map(StagedPoints::records),
                         },
                     )
                 };

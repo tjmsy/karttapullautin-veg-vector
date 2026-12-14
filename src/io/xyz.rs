@@ -48,6 +48,29 @@ pub struct XyzRecord {
     pub _padding: u8,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum PointRecords<'a> {
+    Slice(&'a [XyzRecord]),
+    Chunks(&'a [Vec<XyzRecord>]),
+}
+
+impl<'a> PointRecords<'a> {
+    pub(crate) fn len(self) -> usize {
+        match self {
+            Self::Slice(points) => points.len(),
+            Self::Chunks(chunks) => chunks.iter().map(Vec::len).sum(),
+        }
+    }
+
+    pub(crate) fn iter(self) -> impl Iterator<Item = &'a XyzRecord> {
+        let (slice, chunks) = match self {
+            Self::Slice(points) => (points, &[][..]),
+            Self::Chunks(chunks) => (&[][..], chunks),
+        };
+        slice.iter().chain(chunks.iter().flatten())
+    }
+}
+
 pub struct XyzInternalWriter<W: Write + Seek> {
     inner: Option<W>,
     records_written: u64,
