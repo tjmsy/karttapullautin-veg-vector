@@ -923,9 +923,12 @@ fn process_tile_inner(
         )
         .map_err(|error| anyhow::anyhow!(error.to_string()))?
     };
-    // Later stages read the grid in memory. The file is only for cliffs, or for temp output.
-    let save_heightmap = if vegeonly {
-        config.savetempfiles || (config.savetempfolders && !config.vector_output)
+    // Later stages read the grid in memory. The file is for cliffs, or for a temp
+    // directory that actually keeps it. The vegetation folder copy drops it.
+    let save_heightmap = if vegeonly && config.vector_output {
+        config.savetempfiles && !(config.batch && config.savetempfolders)
+    } else if vegeonly {
+        config.savetempfiles || config.savetempfolders
     } else {
         true
     };
@@ -1082,7 +1085,9 @@ fn process_tile_inner(
     }
     if config.vector_output && vegeonly {
         timing.start_section("temporary file cleanup");
-        if !config.savetempfiles {
+        // The per-tile folder copy keeps vegetation.png, its world file, water.txt
+        // and scan_year.txt. The point cloud and heightmap are not among them.
+        if !config.savetempfiles || (config.batch && config.savetempfolders) {
             fs.remove_file(tmpfolder.join("xyztemp.xyz.bin"))?;
             let heightmap = tmpfolder.join("xyz2.hmap");
             if fs.exists(&heightmap) {
@@ -1187,19 +1192,13 @@ pub fn batch_process<T: Into<PreparedTile>>(
                 } = file_to_process.header.bounds;
 
                 let tmpfolder = PathBuf::from(format!("temp{thread}"));
-                // This mode deletes both temporary copies after use, so move the
-                // owned staging file directly to the location consumers read.
-                let direct_staging = vegeonly && conf.vector_output && !savetempfiles;
-                let tmp_filename = if direct_staging {
-                    fs.create_dir_all(&tmpfolder)?;
-                    let target = tmpfolder.join("xyztemp.xyz.bin");
-                    if fs.exists(&target) {
-                        fs.remove_file(&target)?;
-                    }
-                    target
-                } else {
-                    PathBuf::from(format!("temp{thread}.xyz.bin"))
-                };
+                // The worker owns this staged cloud. Put it where the tile reads it
+                // instead of keeping a second copy beside the temp folder.
+                fs.create_dir_all(&tmpfolder)?;
+                let tmp_filename = tmpfolder.join("xyztemp.xyz.bin");
+                if fs.exists(&tmp_filename) {
+                    fs.remove_file(&tmp_filename)?;
+                }
                 debug!(
                     "Moving input file {} -> {}",
                     file_to_process.staging_path.display(),
@@ -1228,7 +1227,7 @@ pub fn batch_process<T: Into<PreparedTile>>(
                     &tmp_filename,
                     has_zip,
                     ProcessTileExtras {
-                        prepared_in_place: direct_staging,
+                        prepared_in_place: true,
                         bounds: prepared.bounds,
                     },
                 )?;

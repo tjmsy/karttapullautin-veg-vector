@@ -609,7 +609,11 @@ fn makevege_impl(
 
     let vegetation_tiles_only =
         config.vegeonly && config.vector_output && !config.savetempfiles && !vege_bitmode;
-    if !vegetation_tiles_only {
+    // A batch vegetation folder keeps vegetation.png, not the yellow and green layers.
+    let keep_layer_files = !config.vegeonly
+        || !config.vector_output
+        || (config.savetempfiles && !(config.batch && config.savetempfolders));
+    if keep_layer_files {
         let save_png = |image: &PalettedImage, name: &str| {
             image
                 .write_to(
@@ -632,14 +636,16 @@ fn makevege_impl(
             *out = Luma([pixel.green_bit_value()]);
         }
 
-        g_img
-            .write_to(
-                &mut fs
-                    .create(tmpfolder.join("greens_bit.png"))
-                    .expect("error saving png"),
-                image::ImageFormat::Png,
-            )
-            .expect("could not save output png");
+        if keep_layer_files {
+            g_img
+                .write_to(
+                    &mut fs
+                        .create(tmpfolder.join("greens_bit.png"))
+                        .expect("error saving png"),
+                    image::ImageFormat::Png,
+                )
+                .expect("could not save output png");
+        }
 
         let mut y_img = GrayAlphaImage::new(imgye2.width(), imgye2.height());
 
@@ -649,14 +655,16 @@ fn makevege_impl(
             }
         }
 
-        y_img
-            .write_to(
-                &mut fs
-                    .create(tmpfolder.join("yellow_bit.png"))
-                    .expect("error saving png"),
-                image::ImageFormat::Png,
-            )
-            .expect("could not save output png");
+        if keep_layer_files {
+            y_img
+                .write_to(
+                    &mut fs
+                        .create(tmpfolder.join("yellow_bit.png"))
+                        .expect("error saving png"),
+                    image::ImageFormat::Png,
+                )
+                .expect("could not save output png");
+        }
 
         // overlay the two bit images (yellow on top of green) and save as vegetation bit image
         let mut img_bit = DynamicImage::ImageLuma8(g_img);
@@ -694,55 +702,57 @@ fn makevege_impl(
     drop(imggr1);
     drop(imgye2);
 
-    let mut imgwater = PalettedImage::new(
-        img_width,
-        img_height,
-        PaletteColorEnum::BackgroundWhite.to_color(),
-    );
-    let buildings = config.buildings;
-    let water = config.water;
-    if buildings > 0 || water > 0 {
-        visit_points(fs, &xyz_file_in, points, |r| {
-            let (x, y) = (r.x, r.y);
-            let c: u8 = r.classification;
+    if keep_layer_files {
+        let mut imgwater = PalettedImage::new(
+            img_width,
+            img_height,
+            PaletteColorEnum::BackgroundWhite.to_color(),
+        );
+        let buildings = config.buildings;
+        let water = config.water;
+        if buildings > 0 || water > 0 {
+            visit_points(fs, &xyz_file_in, points, |r| {
+                let (x, y) = (r.x, r.y);
+                let c: u8 = r.classification;
 
-            if c == buildings {
-                draw_filled_rect_mut(
-                    &mut imgwater,
-                    Rect::at((x - xmin) as i32 - 1, (ymax - y) as i32 - 1).of_size(3, 3),
-                    PaletteColorEnum::Black.to_color(),
-                );
-            }
-            if c == water {
+                if c == buildings {
+                    draw_filled_rect_mut(
+                        &mut imgwater,
+                        Rect::at((x - xmin) as i32 - 1, (ymax - y) as i32 - 1).of_size(3, 3),
+                        PaletteColorEnum::Black.to_color(),
+                    );
+                }
+                if c == water {
+                    draw_filled_rect_mut(
+                        &mut imgwater,
+                        Rect::at((x - xmin) as i32 - 1, (ymax - y) as i32 - 1).of_size(3, 3),
+                        PaletteColorEnum::Blue.to_color(),
+                    );
+                }
+            })?;
+        }
+
+        for (x, y, hh) in hmap.iter() {
+            if hh < config.waterele {
                 draw_filled_rect_mut(
                     &mut imgwater,
                     Rect::at((x - xmin) as i32 - 1, (ymax - y) as i32 - 1).of_size(3, 3),
                     PaletteColorEnum::Blue.to_color(),
                 );
             }
-        })?;
-    }
-
-    for (x, y, hh) in hmap.iter() {
-        if hh < config.waterele {
-            draw_filled_rect_mut(
-                &mut imgwater,
-                Rect::at((x - xmin) as i32 - 1, (ymax - y) as i32 - 1).of_size(3, 3),
-                PaletteColorEnum::Blue.to_color(),
-            );
         }
+
+        imgwater
+            .write_to(
+                &mut fs
+                    .create(tmpfolder.join("blueblack.png"))
+                    .expect("error saving png"),
+                &palette,
+            )
+            .expect("could not save output png");
+
+        drop(imgwater); // explicitly drop imgwater to free memory
     }
-
-    imgwater
-        .write_to(
-            &mut fs
-                .create(tmpfolder.join("blueblack.png"))
-                .expect("error saving png"),
-            &palette,
-        )
-        .expect("could not save output png");
-
-    drop(imgwater); // explicitly drop imgwater to free memory
 
     let scalefactor = config.scalefactor;
 
