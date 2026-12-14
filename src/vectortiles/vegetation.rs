@@ -607,15 +607,18 @@ impl Collector<'_> {
     }
 }
 
-/// The vegetation polygons of a mosaic, computed on `threads` threads (0 = all cores), in map coordinates of the mosaic's CRS and then Web Mercator metres
+/// The vegetation polygons of a mosaic, computed on `threads` threads (0 = all cores), in map coordinates of the mosaic's CRS and then Web Mercator metres.
+/// The mosaic is consumed so its full-resolution raster can be released before component tracing.
 pub fn polygons(
-    mosaic: &Mosaic,
+    mosaic: Mosaic,
     params: &Params,
     projection: &Projection,
     threads: usize,
 ) -> anyhow::Result<Vec<PolygonFeature>> {
-    let grid = Grid::from_mosaic(mosaic, params);
-    polygons_from_grid(grid, (mosaic.x0, mosaic.y0), params, projection, threads)
+    let origin = (mosaic.x0, mosaic.y0);
+    let grid = Grid::from_mosaic(&mosaic, params);
+    drop(mosaic);
+    polygons_from_grid(grid, origin, params, projection, threads)
 }
 
 /// Compose and reduce raster strips before running global class and component
@@ -1088,7 +1091,7 @@ mod tests {
         ];
         let m = mosaic(&rows, vec![]);
         let projection = super::super::project::Crs::default().projection();
-        let features = polygons(&m, &no_closing(), &projection, 2).unwrap();
+        let features = polygons(m, &no_closing(), &projection, 2).unwrap();
         let level = |f: &PolygonFeature| match f.props[1].1 {
             Value::Int(l) => l,
             _ => panic!(),
@@ -1104,7 +1107,7 @@ mod tests {
     fn open_areas_and_small_areas() {
         // one open area of 3 x 2 blocks and a single block (9 m2 < 36 m2) that is dropped
         let m = mosaic(&["yyy..", "yyy.y", ".....", "....."], vec![]);
-        let features = polygons(&m, &no_closing(), &Projection::default(), 1).unwrap();
+        let features = polygons(m, &no_closing(), &Projection::default(), 1).unwrap();
         assert_eq!(features.len(), 1);
         assert_eq!(features[0].props[0].1, Value::Str("open".into()));
     }
@@ -1113,14 +1116,14 @@ mod tests {
     fn water_cells_leave_the_vegetation_out() {
         let rows = ["yyyyyy", "yyyyyy", "yyyyyy", "yyyyyy"];
         let dry = polygons(
-            &mosaic(&rows, vec![]),
+            mosaic(&rows, vec![]),
             &no_closing(),
             &Projection::default(),
             1,
         )
         .unwrap();
         let wet = polygons(
-            &mosaic(
+            mosaic(
                 &rows,
                 (0..3).flat_map(|y| (0..2).map(move |x| (x, y))).collect(),
             ),

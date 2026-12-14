@@ -262,7 +262,7 @@ pub fn build(runs: &Path, out_dir: &Path, options: &BuildOptions) -> anyhow::Res
             "vegetation mosaic: {}x{} pixels",
             mosaic.width, mosaic.height
         );
-        vegetation::polygons(&mosaic, &params, &projection, options.threads)?
+        vegetation::polygons(mosaic, &params, &projection, options.threads)?
     };
     info!(
         "vegetation: {} polygons ({:.1?})",
