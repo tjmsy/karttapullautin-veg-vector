@@ -25,8 +25,18 @@ pub fn watercells(
     config: &Config,
     tmpfolder: &Path,
 ) -> Result<(), Box<dyn Error>> {
-    const CELL: f64 = 3.0;
+    let (x0, y0) = vegetation_corner(fs, tmpfolder)?;
+    let (columns, rows) = water_grid_from_png(fs, tmpfolder);
+    let mut counts = WaterCounts::new(columns, rows);
+    visit_points(fs, &tmpfolder.join("xyztemp.xyz.bin"), None, |record| {
+        let (x, y) = water_cell(record.x, record.y, x0, y0);
+        counts.add(x, y, record.classification == config.water_class);
+    })?;
+    write_water_cells(fs, tmpfolder, counts.into_wet_cells())?;
+    Ok(())
+}
 
+fn vegetation_corner(fs: &impl FileSystem, tmpfolder: &Path) -> Result<(f64, f64), Box<dyn Error>> {
     let mut pgw = fs.open(tmpfolder.join("vegetation.pgw"))?.lines();
     let x0: f64 = pgw
         .nth(4)
@@ -38,34 +48,39 @@ pub fn watercells(
         .ok_or("vegetation.pgw has no y origin")??
         .trim()
         .parse()?;
+    Ok((x0, y0))
+}
 
-    // (water points, all points) per cell
-    let mut cells: FxHashMap<(i64, i64), (u32, u32)> = FxHashMap::default();
-    let mut reader = XyzInternalReader::new(fs.open(tmpfolder.join("xyztemp.xyz.bin"))?)?;
-    while let Some(chunk) = reader.next_chunk()? {
-        for r in chunk {
-            let cell = (((r.x - x0) / CELL) as i64, ((y0 - r.y) / CELL) as i64);
-            let counts = cells.entry(cell).or_insert((0, 0));
-            counts.1 += 1;
-            if r.classification == config.water_class {
-                counts.0 += 1;
-            }
-        }
+/// 3 m cells across the vegetation image. A missing image still counts, into the overflow map.
+fn water_grid_from_png(fs: &impl FileSystem, tmpfolder: &Path) -> (usize, usize) {
+    let Ok(file) = fs.open(tmpfolder.join("vegetation.png")) else {
+        return (0, 0);
+    };
+    let mut reader = image::ImageReader::new(file);
+    reader.set_format(image::ImageFormat::Png);
+    reader.no_limits();
+    match reader.into_dimensions() {
+        Ok((width, height)) => (width.div_ceil(3) as usize, height.div_ceil(3) as usize),
+        Err(_) => (0, 0),
     }
+}
 
-    write_water_cells(fs, tmpfolder, cells)?;
-    Ok(())
+fn water_cell(x: f64, y: f64, origin_x: f64, origin_y: f64) -> (i64, i64) {
+    const CELL_M: f64 = 3.0;
+    (
+        ((x - origin_x) / CELL_M) as i64,
+        ((origin_y - y) / CELL_M) as i64,
+    )
 }
 
 fn write_water_cells(
     fs: &impl FileSystem,
     tmpfolder: &Path,
-    cells: FxHashMap<(i64, i64), (u32, u32)>,
+    mut cells: Vec<((i64, i64), (u32, u32))>,
 ) -> std::io::Result<()> {
-    let mut wet: Vec<_> = cells.into_iter().filter(|(_, (w, _))| *w > 0).collect();
-    wet.sort_unstable_by_key(|(cell, _)| *cell);
+    cells.sort_unstable_by_key(|(cell, _)| *cell);
     let mut out = std::io::BufWriter::new(fs.create(tmpfolder.join("water.txt"))?);
-    for ((cx, cy), (water, total)) in wet {
+    for ((cx, cy), (water, total)) in cells {
         writeln!(out, "{cx} {cy} {water} {total}")?;
     }
     out.flush()?;
@@ -83,7 +98,6 @@ fn write_vegetation_pgw(
     Ok(())
 }
 
-/// Run `side` while `main` runs on this thread. The browser build has no threads, so it runs `side` first.
 /// Files a vegetation-only vector run keeps in each saved temp folder.
 pub(crate) const VEGETATION_RUN_FILES: &[&str] = &[
     "vegetation.png",
@@ -102,6 +116,7 @@ pub(crate) fn vegetation_temp_is_reduced(config: &Config) -> bool {
         && (!config.savetempfiles || (config.batch && config.savetempfolders))
 }
 
+/// Run `side` while `main` runs on this thread. The browser build has no threads, so it runs `side` first.
 fn beside<T: Send, U>(side: impl FnOnce() -> T + Send, main: impl FnOnce() -> U) -> (T, U) {
     #[cfg(not(target_family = "wasm"))]
     {
@@ -228,22 +243,25 @@ impl WaterCounts {
         }
     }
 
-    fn into_cells(self) -> FxHashMap<(i64, i64), (u32, u32)> {
-        let mut cells = self.overflow;
-        let Some(dense) = self.dense else {
-            return cells;
-        };
-        if self.width == 0 {
-            return cells;
-        }
-        for (index, (water, total)) in dense.into_iter().enumerate() {
-            if water > 0 {
-                cells.insert(
-                    ((index % self.width) as i64, (index / self.width) as i64),
-                    (water, total),
-                );
+    fn into_wet_cells(self) -> Vec<((i64, i64), (u32, u32))> {
+        let mut cells = Vec::new();
+        if let Some(dense) = self.dense
+            && self.width > 0
+        {
+            for (index, (water, total)) in dense.into_iter().enumerate() {
+                if water > 0 {
+                    cells.push((
+                        ((index % self.width) as i64, (index / self.width) as i64),
+                        (water, total),
+                    ));
+                }
             }
         }
+        cells.extend(
+            self.overflow
+                .into_iter()
+                .filter(|(_, (water, _))| *water > 0),
+        );
         cells
     }
 }
@@ -316,11 +334,8 @@ fn makevege_impl(
     let mut water_cells = collect_water.then(|| WaterCounts::new(w_3, h_3));
     visit_points(fs, &xyz_file_in, points, |r| {
         if let Some(cells) = &mut water_cells {
-            cells.add(
-                ((r.x - xmin) / 3.0) as i64,
-                ((ymax - r.y) / 3.0) as i64,
-                r.classification == config.water_class,
-            );
+            let (x, y) = water_cell(r.x, r.y, xmin, ymax);
+            cells.add(x, y, r.classification == config.water_class);
         }
         if vegethin == 0 || ((i + 1) as u32).is_multiple_of(vegethin) {
             let x: f64 = r.x;
@@ -351,7 +366,7 @@ fn makevege_impl(
         i += 1;
     })?;
     // The second pass needs `top`, not the water file. Count cells here and write them while that pass runs.
-    let water_cells = water_cells.map(WaterCounts::into_cells);
+    let water_cells = water_cells.map(WaterCounts::into_wet_cells);
     // rebind the variables to be non-mut for the rest of the function
     let (top, yhit, noyhit) = (top, yhit, noyhit);
 

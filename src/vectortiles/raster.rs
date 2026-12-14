@@ -235,64 +235,47 @@ fn compose_palette_row(dst: &mut [u8], src: &[u8], may_overlap: bool) {
 
 fn read_water(folder: &Path) -> anyhow::Result<Vec<(i64, i64)>> {
     let temp = temp_of(folder);
-    // water.txt: "x y water total" per 3 m cell, from the top-left corner of this sheet
+    // water.txt: "x y water total" per 3 m cell, from the top-left corner of this sheet.
+    // Dry cells are allowed and ignored. The total is kept in the file for the original format.
     let mut water = Vec::new();
     for path in [temp.join("water.txt"), folder.join("water.txt")] {
-        if path.exists() {
-            for (index, line) in BufReader::new(std::fs::File::open(&path)?)
-                .lines()
-                .enumerate()
-            {
-                let line = line?;
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let line_number = index + 1;
-                let mut fields = line.split_whitespace();
-                let x = fields
-                    .next()
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("{}:{line_number}: missing x coordinate", path.display())
-                    })?
-                    .parse::<i64>()
-                    .with_context(|| {
-                        format!("{}:{line_number}: invalid x coordinate", path.display())
-                    })?;
-                let y = fields
-                    .next()
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("{}:{line_number}: missing y coordinate", path.display())
-                    })?
-                    .parse::<i64>()
-                    .with_context(|| {
-                        format!("{}:{line_number}: invalid y coordinate", path.display())
-                    })?;
-                let water_count = fields
-                    .next()
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("{}:{line_number}: missing water count", path.display())
-                    })?
-                    .parse::<u32>()
-                    .with_context(|| {
-                        format!("{}:{line_number}: invalid water count", path.display())
-                    })?;
-                fields
-                    .next()
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("{}:{line_number}: missing total count", path.display())
-                    })?
-                    .parse::<u32>()
-                    .with_context(|| {
-                        format!("{}:{line_number}: invalid total count", path.display())
-                    })?;
-                if water_count > 0 {
-                    water.push((x, y));
-                }
-            }
-            break;
+        if !path.exists() {
+            continue;
         }
+        for (index, line) in BufReader::new(std::fs::File::open(&path)?)
+            .lines()
+            .enumerate()
+        {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let line_number = index + 1;
+            let mut fields = line.split_whitespace();
+            let x = water_number(&mut fields, &path, line_number, "x coordinate")?;
+            let y = water_number(&mut fields, &path, line_number, "y coordinate")?;
+            let water_count: u32 = water_number(&mut fields, &path, line_number, "water count")?;
+            let _total: u32 = water_number(&mut fields, &path, line_number, "total count")?;
+            if water_count > 0 {
+                water.push((x, y));
+            }
+        }
+        break;
     }
     Ok(water)
+}
+
+fn water_number<T: std::str::FromStr>(
+    fields: &mut std::str::SplitWhitespace<'_>,
+    path: &Path,
+    line_number: usize,
+    name: &str,
+) -> anyhow::Result<T> {
+    let raw = fields
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("{}:{line_number}: missing {name}", path.display()))?;
+    raw.parse()
+        .map_err(|_| anyhow::anyhow!("{}:{line_number}: invalid {name}", path.display()))
 }
 
 fn offset_water_cells(
