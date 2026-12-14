@@ -717,46 +717,73 @@ fn block_mode_into(classes: &[u8], width: usize, block: usize, out: &mut [u8]) {
 
 /// Binary dilation or erosion with a k x k square (k odd); the outside of the array counts as false.
 fn window_op(src: &[bool], w: usize, h: usize, k: usize, dilate: bool) -> Vec<bool> {
-    let r = k / 2;
-    let mut prefix = Vec::new();
-    let mut apply = |len: usize, get: &dyn Fn(usize) -> bool, set: &mut dyn FnMut(usize, bool)| {
-        // prefix sums of the trues along one line
-        prefix.resize(len + 1, 0u32);
-        prefix[0] = 0;
+    let mut dst = vec![false; w * h];
+    let mut tmp = vec![false; w * h];
+    let mut pass = MorphologyPass::new(k, dilate);
+    pass.horizontal(src, &mut tmp, w, h);
+    pass.vertical(&tmp, &mut dst, w, h);
+    dst
+}
+
+/// Square morphology split so a closing can reuse one scratch buffer and write back into its source.
+struct MorphologyPass {
+    radius: usize,
+    kernel: usize,
+    dilate: bool,
+    prefix: Vec<u32>,
+}
+
+impl MorphologyPass {
+    fn new(k: usize, dilate: bool) -> Self {
+        Self {
+            radius: k / 2,
+            kernel: k,
+            dilate,
+            prefix: Vec::new(),
+        }
+    }
+
+    fn apply(&mut self, len: usize, get: &dyn Fn(usize) -> bool, set: &mut dyn FnMut(usize, bool)) {
+        let radius = self.radius;
+        let kernel = self.kernel;
+        let dilate = self.dilate;
+        self.prefix.resize(len + 1, 0);
+        self.prefix[0] = 0;
         for i in 0..len {
-            prefix[i + 1] = prefix[i] + get(i) as u32;
+            self.prefix[i + 1] = self.prefix[i] + get(i) as u32;
         }
         for i in 0..len {
-            let (lo, hi) = (i as isize - r as isize, i + r);
-            let count = prefix[(hi + 1).min(len)] - prefix[lo.max(0) as usize];
+            let (lo, hi) = (i as isize - radius as isize, i + radius);
+            let count = self.prefix[(hi + 1).min(len)] - self.prefix[lo.max(0) as usize];
             let inside = lo >= 0 && hi < len;
             set(
                 i,
                 if dilate {
                     count > 0
                 } else {
-                    inside && count as usize == k
+                    inside && count as usize == kernel
                 },
             );
         }
-    };
-    // along x
-    let mut tmp = vec![false; w * h];
-    for y in 0..h {
-        let row = &src[y * w..(y + 1) * w];
-        let out_row = &mut tmp[y * w..(y + 1) * w];
-        apply(w, &|i| row[i], &mut |i, v| out_row[i] = v);
     }
-    // along y
-    let mut out = vec![false; w * h];
-    let mut column_out = vec![false; h];
-    for x in 0..w {
-        apply(h, &|i| tmp[i * w + x], &mut |i, v| column_out[i] = v);
+
+    fn horizontal(&mut self, src: &[bool], tmp: &mut [bool], w: usize, h: usize) {
         for y in 0..h {
-            out[y * w + x] = column_out[y];
+            let row = &src[y * w..(y + 1) * w];
+            let out_row = &mut tmp[y * w..(y + 1) * w];
+            self.apply(w, &|i| row[i], &mut |i, v| out_row[i] = v);
         }
     }
-    out
+
+    fn vertical(&mut self, tmp: &[bool], dst: &mut [bool], w: usize, h: usize) {
+        let mut column = vec![false; h];
+        for x in 0..w {
+            self.apply(h, &|i| tmp[i * w + x], &mut |i, v| column[i] = v);
+            for y in 0..h {
+                dst[y * w + x] = column[y];
+            }
+        }
+    }
 }
 
 /// Binary dilation with a k x k square (k odd); the outside of the array counts as false.
@@ -768,6 +795,7 @@ pub fn dilate(src: &[bool], w: usize, h: usize, k: usize) -> Vec<bool> {
 /// and the edge of the array is not treated as empty.
 pub fn closing_padded(mask: &[bool], w: usize, h: usize, k: usize, pad: usize) -> Vec<bool> {
     let (pw, ph) = (w + 2 * pad, h + 2 * pad);
+    // Dilation and erosion share one scratch buffer and write back into the padded grid.
     let mut padded = vec![false; pw * ph];
     for y in 0..ph {
         let sy = y.saturating_sub(pad).min(h - 1);
@@ -776,11 +804,18 @@ pub fn closing_padded(mask: &[bool], w: usize, h: usize, k: usize, pad: usize) -
             padded[y * pw + x] = mask[sy * w + sx];
         }
     }
-    let closed = window_op(&window_op(&padded, pw, ph, k, true), pw, ph, k, false);
+    let mut scratch = vec![false; pw * ph];
+    let mut dilate = MorphologyPass::new(k, true);
+    dilate.horizontal(&padded, &mut scratch, pw, ph);
+    dilate.vertical(&scratch, &mut padded, pw, ph);
+    let mut erode = MorphologyPass::new(k, false);
+    erode.horizontal(&padded, &mut scratch, pw, ph);
+    erode.vertical(&scratch, &mut padded, pw, ph);
+    drop(scratch);
     let mut out = vec![false; w * h];
     for y in 0..h {
         out[y * w..(y + 1) * w]
-            .copy_from_slice(&closed[(y + pad) * pw + pad..(y + pad) * pw + pad + w]);
+            .copy_from_slice(&padded[(y + pad) * pw + pad..(y + pad) * pw + pad + w]);
     }
     out
 }
