@@ -464,6 +464,11 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Sync + Clone + 'static>
                                 started.elapsed(),
                             );
                         }
+                        // ExtractOnce reads each sheet once, into every tile that needs it.
+                        // The memory filesystem is holding a copy of the disk file; drop that
+                        // copy before the next sheet is decoded.
+                        drop(reader);
+                        release_memory_file(&fs, &laz_p.path)?;
                     }
                     Operation::Process { tile } => {
                         log::trace!("Processing tile {tile:?}");
@@ -738,6 +743,14 @@ fn load_reusable_cloud(
     }
 }
 
+/// Drop a file that exists only as a memory-filesystem copy of something already on disk.
+fn release_memory_file(fs: &impl FileSystem, path: &Path) -> anyhow::Result<()> {
+    if fs.keeps_files_in_memory() && fs.exists(path) {
+        fs.remove_file(path)?;
+    }
+    Ok(())
+}
+
 pub fn process_tile(
     fs: &(impl FileSystem + Sync),
     config: &Config,
@@ -923,6 +936,11 @@ fn process_tile_inner(
         ));
     }
 
+    // The original sheet is not read again. A prepared cloud is the target file itself.
+    if input_file != target_file {
+        release_memory_file(fs, input_file)?;
+    }
+
     info!("Done");
 
     let &Config {
@@ -944,6 +962,13 @@ fn process_tile_inner(
 
     let point_bounds = bounds.or(converted_bounds);
     let cloud = reused_points.into_vec();
+    // Vegetation reads this copy when the points fit in memory. A reduced
+    // vegetation run deletes the file afterwards, so it does not have to sit
+    // beside the point vec through heightmap and vegetation generation.
+    if vegetation::vegetation_temp_is_reduced(config) && cloud.is_some() && fs.exists(&target_file)
+    {
+        fs.remove_file(&target_file)?;
+    }
     let xyz_03 = if let Some(points) = cloud.as_deref() {
         debug!(
             "Building ground heightmap from {} converted points",
@@ -1126,7 +1151,10 @@ fn process_tile_inner(
     }
     if vegetation::vegetation_temp_is_reduced(config) {
         timing.start_section("temporary file cleanup");
-        fs.remove_file(tmpfolder.join("xyztemp.xyz.bin"))?;
+        let cloud_file = tmpfolder.join("xyztemp.xyz.bin");
+        if fs.exists(&cloud_file) {
+            fs.remove_file(cloud_file)?;
+        }
         let heightmap = tmpfolder.join("xyz2.hmap");
         if fs.exists(&heightmap) {
             fs.remove_file(heightmap)?;
@@ -1547,7 +1575,7 @@ pub fn batch_process<T: Into<PreparedTile>>(
 
 #[cfg(test)]
 mod tests {
-    use super::{checked_image_dimension, parse_xyz_line, read_world_file};
+    use super::{checked_image_dimension, parse_xyz_line, process_tile, read_world_file};
     use crate::io::fs::{FileSystem, memory::MemoryFileSystem};
     use crate::io::xyz::XyzRecord;
     use std::io::Write;
@@ -1607,6 +1635,42 @@ mod tests {
             drop(file);
             assert!(read_world_file(&fs, Path::new("tile.pgw")).is_err());
         }
+    }
+
+    #[test]
+    fn vegetation_memory_run_drops_the_source_and_keeps_a_saved_cloud() {
+        use crate::config::Config;
+
+        let mut config = Config::load_or_create_default().unwrap();
+        config.vegeonly = true;
+        config.vector_output = true;
+        config.savetempfiles = true;
+        config.vegethin = 1;
+        let fs = MemoryFileSystem::new();
+        let input = Path::new("input.xyz");
+        let mut source = fs.create(input).unwrap();
+        source
+            .write_all(b"0 0 0.5 2 1 1\n0.1 0.1 1.5 9 1 1\n3 3 0.5 1 1 1\n")
+            .unwrap();
+        drop(source);
+
+        process_tile(&fs, &config, &String::new(), Path::new("temp"), input, true).unwrap();
+
+        assert!(!fs.exists(input));
+        assert!(fs.exists(Path::new("temp/xyztemp.xyz.bin")));
+        assert!(fs.exists(Path::new("temp/vegetation.png")));
+
+        config.savetempfiles = false;
+        let mut source = fs.create(input).unwrap();
+        source
+            .write_all(b"0 0 0.5 2 1 1\n0.1 0.1 1.5 9 1 1\n3 3 0.5 1 1 1\n")
+            .unwrap();
+        drop(source);
+        process_tile(&fs, &config, &String::new(), Path::new("temp"), input, true).unwrap();
+        assert!(!fs.exists(input));
+        assert!(!fs.exists(Path::new("temp/xyztemp.xyz.bin")));
+        assert!(fs.exists(Path::new("temp/vegetation.png")));
+        assert!(fs.exists(Path::new("temp/water.txt")));
     }
 
     #[test]

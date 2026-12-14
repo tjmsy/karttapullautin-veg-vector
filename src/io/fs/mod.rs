@@ -44,6 +44,11 @@ pub trait FileSystem: std::fmt::Debug {
     /// Move a file.
     fn rename(&self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<(), io::Error>;
 
+    /// The file bytes live in this process. Removing one does not change the user's disk.
+    fn keeps_files_in_memory(&self) -> bool {
+        false
+    }
+
     /// Extract a ZIP archive to a directory.
     #[cfg(feature = "shapefile")]
     fn extract_zip(

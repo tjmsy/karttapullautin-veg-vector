@@ -374,6 +374,10 @@ impl AsRef<[u8]> for FileData {
 }
 
 impl FileSystem for MemoryFileSystem {
+    fn keeps_files_in_memory(&self) -> bool {
+        true
+    }
+
     fn create_dir_all(&self, path: impl AsRef<Path>) -> Result<(), io::Error> {
         let mut root = self.root.write().expect("root lock poisoned");
         let path = path.as_ref();
