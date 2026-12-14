@@ -1,3 +1,6 @@
+use std::borrow::Cow;
+use std::path::Path;
+
 use crate::vec2d::Vec2D;
 
 use super::{bytes::FromToBytes, fs::FileSystem};
@@ -60,6 +63,59 @@ impl HeightMap {
     /// which actually does not lie in a cell in the grid, but rather at the edge of the last cell.
     pub fn maxy(&self) -> f64 {
         self.yoffset + self.scale * self.grid.height() as f64
+    }
+
+    /// Use the grid the caller already holds, or read `path` when it does not.
+    pub fn supplied_or_file<'a>(
+        supplied: Option<&'a Self>,
+        fs: &impl FileSystem,
+        path: impl AsRef<Path>,
+    ) -> std::io::Result<Cow<'a, Self>> {
+        match supplied {
+            Some(heightmap) => Ok(Cow::Borrowed(heightmap)),
+            None => Ok(Cow::Owned(Self::from_file(fs, path)?)),
+        }
+    }
+
+    /// Elevation of the cell that contains a world coordinate.
+    ///
+    /// The index is truncated, which is how a point is matched to the cell it falls in.
+    pub fn cell_elevation(&self, x: f64, y: f64) -> f64 {
+        let (column, row) = self.cell_index(x, y);
+        self.grid[(column, row)]
+    }
+
+    /// Bilinear elevation at a world coordinate.
+    ///
+    /// Past the last column or row, the missing neighbor repeats the edge elevation.
+    pub fn interpolate(&self, x: f64, y: f64) -> f64 {
+        let (column, row) = self.cell_index(x, y);
+        let a = self.grid[(column, row)];
+        let (b, c, d) = if column < self.grid.width() - 1 && row < self.grid.height() - 1 {
+            (
+                self.grid[(column + 1, row)],
+                self.grid[(column, row + 1)],
+                self.grid[(column + 1, row + 1)],
+            )
+        } else if column < self.grid.width() - 1 {
+            (self.grid[(column + 1, row)], a, a)
+        } else if row < self.grid.height() - 1 {
+            (a, self.grid[(column, row + 1)], a)
+        } else {
+            (a, a, a)
+        };
+        let dist_x = (x - self.xoffset) / self.scale - column as f64;
+        let dist_y = (y - self.yoffset) / self.scale - row as f64;
+        let ab = a * (1.0 - dist_x) + b * dist_x;
+        let cd = c * (1.0 - dist_x) + d * dist_x;
+        ab * (1.0 - dist_y) + cd * dist_y
+    }
+
+    fn cell_index(&self, x: f64, y: f64) -> (usize, usize) {
+        (
+            ((x - self.xoffset) / self.scale) as usize,
+            ((y - self.yoffset) / self.scale) as usize,
+        )
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (f64, f64, f64)> + '_ {
@@ -127,6 +183,24 @@ impl FromToBytes for HeightMap {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn interpolation_follows_the_cell_and_extends_the_edge() {
+        let mut grid = Vec2D::new(2, 2, 0.0);
+        grid[(0, 0)] = 0.0;
+        grid[(1, 0)] = 10.0;
+        grid[(0, 1)] = 20.0;
+        grid[(1, 1)] = 30.0;
+        let heightmap = HeightMap {
+            xoffset: 100.0,
+            yoffset: 200.0,
+            scale: 2.0,
+            grid,
+        };
+        assert_eq!(heightmap.cell_elevation(100.0, 200.0), 0.0);
+        assert_eq!(heightmap.interpolate(101.0, 201.0), 15.0);
+        assert_eq!(heightmap.interpolate(103.0, 200.0), 10.0);
+    }
 
     #[test]
     fn snap_moves_an_exact_contour_and_leaves_other_elevations() {

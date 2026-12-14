@@ -5,7 +5,6 @@ use crate::geometry::Classification;
 use crate::geometry::Geometry;
 use crate::geometry::Point2;
 use crate::geometry::Polylines;
-use crate::io::bytes::FromToBytes;
 use crate::io::fs::FileSystem;
 use crate::io::heightmap::HeightMap;
 use crate::palette::{
@@ -532,9 +531,7 @@ fn load_curve_inputs(
     } = config;
     formlinesteepness *= scalefactor;
 
-    let heightmap_in = tmpfolder.join("xyz2.hmap");
-    let mut reader = fs.open(heightmap_in)?;
-    let hmap = HeightMap::from_bytes(&mut reader)?;
+    let hmap = HeightMap::from_file(fs, tmpfolder.join("xyz2.hmap"))?;
 
     let xyz = &hmap.grid;
     let mut steepness = Vec2D::new(xyz.width(), xyz.height(), 0f64);

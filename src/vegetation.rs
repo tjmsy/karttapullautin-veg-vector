@@ -11,7 +11,6 @@ use std::path::Path;
 
 use crate::config::{Config, Zone};
 use crate::constants::{PX_PER_M, RATIO_EPSILON};
-use crate::io::bytes::FromToBytes;
 use crate::io::fs::FileSystem;
 use crate::io::heightmap::HeightMap;
 use crate::io::xyz::{XyzInternalReader, XyzRecord};
@@ -206,14 +205,7 @@ fn makevege_impl(
 ) -> Result<(), Box<dyn Error>> {
     info!("Generating vegetation...");
 
-    let loaded_heightmap;
-    let hmap = if let Some(heightmap) = heightmap {
-        heightmap
-    } else {
-        let mut reader = fs.open(tmpfolder.join("xyz2.hmap"))?;
-        loaded_heightmap = HeightMap::from_bytes(&mut reader)?;
-        &loaded_heightmap
-    };
+    let hmap = HeightMap::supplied_or_file(heightmap, fs, tmpfolder.join("xyz2.hmap"))?;
 
     // in world coordinates
     let size = hmap.scale;
@@ -294,10 +286,7 @@ fn makevege_impl(
             let xx = ((x - xmin) / 3.0) as usize;
             let yy = ((y - ymin) / 3.0) as usize;
 
-            if r3 == 2
-                || h < yellowheight
-                    + xyz[(((x - xmin) / size) as usize, ((y - ymin) / size) as usize)]
-            {
+            if r3 == 2 || h < yellowheight + hmap.cell_elevation(x, y) {
                 yhit[(xx, yy)] += 1;
             } else if r4 == 1 && r5 == 1 {
                 noyhit[(xx, yy)] += yellowfirstlast;
@@ -347,36 +336,7 @@ fn makevege_impl(
                 firsthit[(xx, yy)] += 1;
             }
 
-            // linear interpolation of the height at the point based on the surrpoinding cells in the heightmap
-            let thelele = {
-                let xx = ((x - xmin) / size) as usize;
-                let yy = ((y - ymin) / size) as usize;
-
-                let a = xyz[(xx, yy)];
-
-                // if we are on the edge, simply extend the values
-                let (b, c, d) = if xx < xyz.width() - 1 && yy < xyz.height() - 1 {
-                    // inside, take all values
-                    (xyz[(xx + 1, yy)], xyz[(xx, yy + 1)], xyz[(xx + 1, yy + 1)])
-                } else if xx < xyz.width() - 1 {
-                    // on bottom edge, extend downwards
-                    (xyz[(xx + 1, yy)], a, a)
-                } else if yy < xyz.height() - 1 {
-                    // on right edge, extend to the right
-                    (a, xyz[(xx, yy + 1)], a)
-                } else {
-                    // in corner, use this height for all
-                    (a, a, a)
-                };
-
-                let distx = (x - xmin) / size - xx as f64;
-                let disty = (y - ymin) / size - yy as f64;
-
-                // linear interpolation of the elevation at the point
-                let ab = a * (1.0 - distx) + b * distx;
-                let cd = c * (1.0 - distx) + d * distx;
-                ab * (1.0 - disty) + cd * disty
-            };
+            let thelele = hmap.interpolate(x, y);
 
             let xx = ((x - xmin) / block / (step as f64)) as usize;
             let yy = ((y - ymin) / block / (step as f64)) as usize;

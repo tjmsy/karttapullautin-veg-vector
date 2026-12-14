@@ -306,14 +306,7 @@ pub(crate) fn knolldetector_with_heightmap(
 
     let interval = 0.3 * scalefactor;
 
-    let loaded_heightmap;
-    let hmap = if let Some(heightmap) = heightmap {
-        heightmap
-    } else {
-        let heightmap_in = tmpfolder.join("xyz_03.hmap");
-        loaded_heightmap = HeightMap::from_bytes(&mut fs.open(heightmap_in)?)?;
-        &loaded_heightmap
-    };
+    let hmap = HeightMap::supplied_or_file(heightmap, fs, tmpfolder.join("xyz_03.hmap"))?;
 
     // in world coordinates
     let xstart = hmap.xoffset;
@@ -1070,10 +1063,7 @@ pub(crate) fn xyzknolls_with_heightmap(
 
     let hmap = match source {
         Some(heightmap) => heightmap,
-        None => {
-            let heightmap_in = tmpfolder.join("xyz_03.hmap");
-            HeightMap::from_bytes(&mut fs.open(heightmap_in)?)?
-        }
+        None => HeightMap::from_file(fs, tmpfolder.join("xyz_03.hmap"))?,
     };
 
     let xmax = hmap.grid.width().saturating_sub(1);

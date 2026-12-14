@@ -10,7 +10,6 @@ use crate::constants::{FIXED_POINT_SCALE, SMOOTHING_EPSILON};
 use crate::geometry::{
     BinaryDxf, Bounds, Classification, Geometry, Point2, Point3, Points, Polylines,
 };
-use crate::io::bytes::FromToBytes;
 use crate::io::fs::FileSystem;
 use crate::io::heightmap::HeightMap;
 use crate::vec2d::Vec2D;
@@ -567,14 +566,7 @@ pub(crate) fn smoothjoin_with_heightmap(
 
     let interval = halfinterval;
 
-    let loaded_heightmap;
-    let hmap = if let Some(heightmap) = heightmap {
-        heightmap
-    } else {
-        let heightmap_in = tmpfolder.join("xyz_knolls.hmap");
-        loaded_heightmap = HeightMap::from_bytes(&mut fs.open(heightmap_in)?)?;
-        &loaded_heightmap
-    };
+    let hmap = HeightMap::supplied_or_file(heightmap, fs, tmpfolder.join("xyz_knolls.hmap"))?;
 
     // in world coordinates
     let xstart = hmap.xoffset;

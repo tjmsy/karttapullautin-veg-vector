@@ -6,13 +6,13 @@ use imageproc::rect::Rect;
 use log::info;
 use std::{error::Error, path::Path};
 
-use crate::io::{bytes::FromToBytes, fs::FileSystem, heightmap::HeightMap, xyz::XyzInternalReader};
+use crate::io::{fs::FileSystem, heightmap::HeightMap, xyz::XyzInternalReader};
 
 pub fn blocks(fs: &impl FileSystem, tmpfolder: &Path) -> Result<(), Box<dyn Error>> {
     info!("Identifying blocks...");
 
     let heightmap_in = tmpfolder.join("xyz2.hmap");
-    let hmap = HeightMap::from_bytes(&mut fs.open(heightmap_in)?)?;
+    let hmap = HeightMap::from_file(fs, heightmap_in)?;
 
     let xstartxyz = hmap.xoffset;
     let ystartxyz = hmap.yoffset;

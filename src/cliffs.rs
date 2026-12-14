@@ -7,7 +7,6 @@ use std::path::Path;
 
 use crate::config::Config;
 use crate::geometry::{BinaryDxf, Bounds, Classification, Point2, Polylines};
-use crate::io::bytes::FromToBytes;
 use crate::io::fs::FileSystem;
 use crate::io::heightmap::HeightMap;
 use crate::io::xyz::XyzInternalReader;
@@ -38,7 +37,7 @@ pub fn makecliffs(
     }
 
     let heightmap_in = tmpfolder.join("xyz2.hmap");
-    let hmap = HeightMap::from_bytes(&mut fs.open(&heightmap_in)?)?;
+    let hmap = HeightMap::from_file(fs, &heightmap_in)?;
 
     // in world coordinates
     let xmax = hmap.maxx();
