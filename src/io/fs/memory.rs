@@ -231,6 +231,12 @@ impl FileSystem for MemoryFileSystem {
         let parts = root.resolve_path(path)?;
         let mut dir: &mut Directory = &mut root.0;
         for name in parts {
+            if dir.files.contains_key(&name) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "a file exists with this name",
+                ));
+            }
             dir = dir.subdirs.entry(name).or_default();
         }
         Ok(())
@@ -314,6 +320,13 @@ impl FileSystem for MemoryFileSystem {
         // get file name
         let name = file_name(path)?;
 
+        if dir.subdirs.contains_key(&name) {
+            return Err(io::Error::new(
+                io::ErrorKind::IsADirectory,
+                "path is a directory",
+            ));
+        }
+
         // open or create new file
         let file = dir.files.entry(name).or_insert(FileEntry::new());
 
@@ -367,10 +380,15 @@ impl FileSystem for MemoryFileSystem {
         // get file name
         let name = file_name(path)?;
 
-        // remove the file
-        dir.files
-            .remove(&name)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "file not found"))?;
+        if dir.files.remove(&name).is_none() {
+            if dir.subdirs.contains_key(&name) {
+                return Err(io::Error::new(
+                    io::ErrorKind::IsADirectory,
+                    "path is a directory",
+                ));
+            }
+            return Err(io::Error::new(io::ErrorKind::NotFound, "file not found"));
+        }
 
         Ok(())
     }
@@ -444,6 +462,12 @@ impl FileSystem for MemoryFileSystem {
 
         // get file names
         let to_name = file_name(to)?;
+        if to_dir.subdirs.contains_key(&to_name) {
+            return Err(io::Error::new(
+                io::ErrorKind::IsADirectory,
+                "destination is a directory",
+            ));
+        }
         let to_file = to_dir.files.entry(to_name).or_insert(FileEntry::new());
         // copy the data
         let mut to_data = to_file.data.write().expect("file data lock poisoned");
@@ -800,6 +824,31 @@ mod test {
 
         let read = fs.read_to_string(path2).unwrap();
         assert_eq!(read, content);
+    }
+
+    #[test]
+    fn a_file_and_a_directory_cannot_share_a_name() {
+        let fs = MemoryFileSystem::new();
+        fs.create_dir_all("folder").unwrap();
+        match fs.create("folder") {
+            Ok(_) => panic!("directory should not be opened as a file"),
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::IsADirectory),
+        }
+        assert_eq!(
+            fs.remove_file("folder").unwrap_err().kind(),
+            io::ErrorKind::IsADirectory
+        );
+
+        fs.create("file.txt").unwrap().write_all(b"x").unwrap();
+        assert_eq!(
+            fs.create_dir_all("file.txt/child").unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        fs.create_dir_all("dest").unwrap();
+        assert_eq!(
+            fs.copy("file.txt", "dest").unwrap_err().kind(),
+            io::ErrorKind::IsADirectory
+        );
     }
 
     #[test]
