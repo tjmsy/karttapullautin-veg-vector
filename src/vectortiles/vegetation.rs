@@ -17,6 +17,7 @@ use super::raster::{self, BACKGROUND, FIRST_GREEN, Mosaic, OPEN};
 use geo::{Area, BooleanOps, Coord, LineString, MultiPolygon, Polygon};
 use rayon::prelude::*;
 
+#[derive(Clone, Copy)]
 pub struct Params {
     /// size of the grid cells in metres (pixels of the vegetation image)
     pub block: usize,
@@ -414,34 +415,66 @@ pub(super) fn polygons_from_cached_strips(
     let halo = morphology_halo(params);
     let mut raw_bands = std::collections::BTreeMap::new();
     let mut core = Vec::new();
-    for top in (0..h).step_by(rows) {
-        let bottom = top + rows.min(h - top);
-        let first = top.saturating_sub(halo);
-        let last = bottom.saturating_add(halo).min(h);
-        let first_band = first / rows * rows;
-        raw_bands.retain(|&row, _| row >= first_band);
-        core.resize((bottom - top) * w, BACKGROUND);
-        if cache.read(top, &mut core)? {
-            continue;
-        }
-        let mut band = Vec::with_capacity((last - first) * w);
-        for start in (first_band..last).step_by(rows) {
-            let end = start + rows.min(h - start);
-            if let std::collections::btree_map::Entry::Vacant(entry) = raw_bands.entry(start) {
-                let mut raw = vec![BACKGROUND; (end - start) * w];
-                reader.read(start, &mut raw)?;
-                entry.insert(raw);
+    // Morphology only needs the raw halo, so prepare this strip while the next one is read.
+    std::thread::scope(|scope| -> anyhow::Result<()> {
+        let mut inflight: Option<(usize, std::thread::ScopedJoinHandle<'_, Vec<u8>>)> = None;
+        for top in (0..h).step_by(rows) {
+            let bottom = top + rows.min(h - top);
+            let first = top.saturating_sub(halo);
+            let last = bottom.saturating_add(halo).min(h);
+            let first_band = first / rows * rows;
+            raw_bands.retain(|&row, _| row >= first_band);
+            core.resize((bottom - top) * w, BACKGROUND);
+            if cache.read(top, &mut core)? {
+                continue;
             }
-            let from = (first.max(start) - start) * w;
-            let to = (last.min(end) - start) * w;
-            band.extend_from_slice(&raw_bands[&start][from..to]);
+            let mut band = Vec::with_capacity((last - first) * w);
+            for start in (first_band..last).step_by(rows) {
+                let end = start + rows.min(h - start);
+                if let std::collections::btree_map::Entry::Vacant(entry) = raw_bands.entry(start) {
+                    let mut raw = vec![BACKGROUND; (end - start) * w];
+                    reader.read(start, &mut raw)?;
+                    entry.insert(raw);
+                }
+                let from = (first.max(start) - start) * w;
+                let to = (last.min(end) - start) * w;
+                band.extend_from_slice(&raw_bands[&start][from..to]);
+            }
+            if let Some((ready_top, job)) = inflight.take() {
+                cache.write(
+                    ready_top,
+                    &job.join().expect("vegetation strip prepare panicked"),
+                )?;
+            }
+            let water_start = reader.water.partition_point(|&(_, y)| y < first as i64);
+            let water_end = reader.water.partition_point(|&(_, y)| y < last as i64);
+            let water = reader.water[water_start..water_end].to_vec();
+            let params = *params;
+            inflight = Some((
+                top,
+                scope.spawn(move || {
+                    StripPrepare {
+                        band,
+                        w,
+                        first,
+                        last,
+                        top,
+                        bottom,
+                        water,
+                        params,
+                    }
+                    .core()
+                }),
+            ));
         }
-        let prepared = Grid::prepare_band(band, w, first, last, &reader.water, params);
-        cache.write(
-            top,
-            &prepared.classes[(top - first) * w..(bottom - first) * w],
-        )?;
-    }
+        if let Some((ready_top, job)) = inflight {
+            cache.write(
+                ready_top,
+                &job.join().expect("vegetation strip prepare panicked"),
+            )?;
+        }
+        Ok(())
+    })?;
     reader.log_cache();
     cache.log_summary("prepared raster");
     drop(raw_bands);
@@ -455,31 +488,61 @@ pub(super) fn polygons_from_cached_strips(
         top: None,
         data: Vec::new(),
     };
-    let mut batch = PolygonBatch::new(origin, params, projection, pool);
-    for (select, green) in [(is_open as fn(u8) -> bool, false), (is_green, true)] {
-        let mut index = super::components::ComponentIndex::new(w);
+    std::thread::scope(|scope| -> anyhow::Result<_> {
+        let mut batch = PolygonBatch::new(origin, params, projection, pool);
+        // One pass feeds both indexes, so each prepared strip is read once.
+        let mut open_index = super::components::ComponentIndex::new(w);
+        let mut green_index = super::components::ComponentIndex::new(w);
         for y in 0..h {
             let row = source.row(y)?;
-            index.push_row_with(|x| select(row[x]));
+            open_index.push_row_with(|x| is_open(row[x]));
+            green_index.push_row_with(|x| is_green(row[x]));
         }
-        for component in index.into_components(|cells| !too_small(params, cells)) {
+        for component in open_index.into_components(|cells| !too_small(params, cells)) {
             let start = batch.collector.emitted.len();
-            if green {
-                batch
-                    .collector
-                    .green_component(&mut source, component, (0, 0), None)?;
-            } else {
-                batch.collector.open_component(component);
-            }
+            batch.collector.open_component(component);
+            batch.account_from(start);
+            batch.flush(scope, false);
+        }
+        for component in green_index.into_components(|cells| !too_small(params, cells)) {
+            let start = batch.collector.emitted.len();
+            batch
+                .collector
+                .green_component(&mut source, component, (0, 0), None)?;
             batch.account_from(start);
             // Flush between roots so nested areas and their parents stay
             // together, in the same draw order as one unbatched pass.
-            batch.flush(false);
+            batch.flush(scope, false);
         }
+        drop(source);
+        Ok(batch.finish(scope))
+    })
+}
+
+struct StripPrepare {
+    band: Vec<u8>,
+    w: usize,
+    first: usize,
+    last: usize,
+    top: usize,
+    bottom: usize,
+    water: Vec<(i64, i64)>,
+    params: Params,
+}
+
+impl StripPrepare {
+    fn core(self) -> Vec<u8> {
+        let prepared = Grid::prepare_band(
+            self.band,
+            self.w,
+            self.first,
+            self.last,
+            &self.water,
+            &self.params,
+        );
+        prepared.classes[(self.top - self.first) * self.w..(self.bottom - self.first) * self.w]
+            .to_vec()
     }
-    drop(source);
-    batch.flush(true);
-    Ok(batch.features)
 }
 
 fn is_open(class: u8) -> bool {
@@ -657,36 +720,37 @@ fn polygons_from_grid(
     projection: &Projection,
     pool: &rayon::ThreadPool,
 ) -> anyhow::Result<Vec<PolygonFeature>> {
-    let mut batch = PolygonBatch::new(origin, params, projection, pool);
-    let keep = |cells| !too_small(params, cells);
+    std::thread::scope(|scope| {
+        let mut batch = PolygonBatch::new(origin, params, projection, pool);
+        let keep = |cells| !too_small(params, cells);
 
-    // open land first, no nesting. Masks are built one component at a time.
-    let open = raster::component_set(grid.w, grid.h, |i| grid.classes[i] == OPEN);
-    open.for_each(keep, |comp| {
-        let start = batch.collector.emitted.len();
-        batch.collector.open_component(comp);
-        batch.account_from(start);
-        batch.flush(false);
-        Ok::<(), anyhow::Error>(())
-    })?;
-    // then the greens, nested
-    let (w, h) = (grid.w, grid.h);
-    let green = raster::component_set(w, h, |i| is_green(grid.classes[i]));
-    green.for_each(keep, |comp| {
-        let start = batch.collector.emitted.len();
-        batch
-            .collector
-            .green_component(&mut grid, comp, (0, 0), None)?;
-        batch.account_from(start);
-        batch.flush(false);
-        Ok::<(), anyhow::Error>(())
-    })?;
-    drop(grid);
-    batch.flush(true);
-    Ok(batch.features)
+        // open land first, no nesting. Masks are built one component at a time.
+        let open = raster::component_set(grid.w, grid.h, |i| grid.classes[i] == OPEN);
+        open.for_each(keep, |comp| {
+            let start = batch.collector.emitted.len();
+            batch.collector.open_component(comp);
+            batch.account_from(start);
+            batch.flush(scope, false);
+            Ok::<(), anyhow::Error>(())
+        })?;
+        // then the greens, nested
+        let (w, h) = (grid.w, grid.h);
+        let green = raster::component_set(w, h, |i| is_green(grid.classes[i]));
+        green.for_each(keep, |comp| {
+            let start = batch.collector.emitted.len();
+            batch
+                .collector
+                .green_component(&mut grid, comp, (0, 0), None)?;
+            batch.account_from(start);
+            batch.flush(scope, false);
+            Ok::<(), anyhow::Error>(())
+        })?;
+        drop(grid);
+        Ok(batch.finish(scope))
+    })
 }
 
-struct PolygonBatch<'a> {
+struct PolygonBatch<'scope, 'a> {
     collector: Collector<'a>,
     features: Vec<PolygonFeature>,
     mask_bytes: usize,
@@ -694,9 +758,11 @@ struct PolygonBatch<'a> {
     params: &'a Params,
     projection: &'a Projection,
     pool: &'a rayon::ThreadPool,
+    /// The previous batch, rendered while the next components are collected.
+    pending: Option<std::thread::ScopedJoinHandle<'scope, Vec<PolygonFeature>>>,
 }
 
-impl<'a> PolygonBatch<'a> {
+impl<'scope, 'a: 'scope> PolygonBatch<'scope, 'a> {
     fn new(
         origin: (i64, i64),
         params: &'a Params,
@@ -714,6 +780,7 @@ impl<'a> PolygonBatch<'a> {
             params,
             projection,
             pool,
+            pending: None,
         }
     }
 
@@ -723,7 +790,14 @@ impl<'a> PolygonBatch<'a> {
         }
     }
 
-    fn flush(&mut self, force: bool) {
+    fn collect_pending(&mut self) {
+        if let Some(job) = self.pending.take() {
+            self.features
+                .extend(job.join().expect("vegetation polygon render panicked"));
+        }
+    }
+
+    fn flush(&mut self, scope: &'scope std::thread::Scope<'scope, '_>, force: bool) {
         if self.collector.emitted.is_empty() {
             return;
         }
@@ -733,15 +807,23 @@ impl<'a> PolygonBatch<'a> {
         {
             return;
         }
-        self.features.extend(render_polygons(
-            &mut self.collector.emitted,
-            self.origin,
-            self.params,
-            self.projection,
-            self.pool,
-        ));
-        self.collector.emitted.clear();
+        // The render only needs the masks already collected. Tracing continues on this thread.
+        self.collect_pending();
+        let mut emitted = std::mem::take(&mut self.collector.emitted);
         self.mask_bytes = 0;
+        let origin = self.origin;
+        let params = self.params;
+        let projection = self.projection;
+        let pool = self.pool;
+        self.pending = Some(
+            scope.spawn(move || render_polygons(&mut emitted, origin, params, projection, pool)),
+        );
+    }
+
+    fn finish(mut self, scope: &'scope std::thread::Scope<'scope, '_>) -> Vec<PolygonFeature> {
+        self.flush(scope, true);
+        self.collect_pending();
+        self.features
     }
 }
 
