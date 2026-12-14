@@ -72,6 +72,40 @@ fn write_water_cells(
     Ok(())
 }
 
+fn write_vegetation_pgw(
+    fs: &impl FileSystem,
+    tmpfolder: &Path,
+    xmin: f64,
+    ymax: f64,
+) -> std::io::Result<()> {
+    let mut writer = fs.create(tmpfolder.join("vegetation.pgw"))?;
+    write!(writer, "1.0\r\n0.0\r\n0.0\r\n-1.0\r\n{xmin}\r\n{ymax}\r\n")?;
+    Ok(())
+}
+
+/// Run `side` while `main` runs on this thread. The browser build has no threads, so it runs `side` first.
+fn beside<T: Send, U>(side: impl FnOnce() -> T + Send, main: impl FnOnce() -> U) -> (T, U) {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        std::thread::scope(|scope| {
+            let side = scope.spawn(side);
+            let main = main();
+            (side.join().expect("vegetation worker panicked"), main)
+        })
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let side = side();
+        (side, main())
+    }
+}
+
+fn undergrowth_pair(image: &mut PalettedImage, x: f32, top: f32, bottom: f32) {
+    let color = PaletteColorEnum::Undergrowth.to_color();
+    draw_line_segment_mut(image, (x, top), (x, bottom), color);
+    draw_line_segment_mut(image, (x + 1.0, top), (x + 1.0, bottom), color);
+}
+
 pub fn makevege(
     fs: &(impl FileSystem + Sync),
     config: &Config,
@@ -397,25 +431,12 @@ fn makevege_impl(
         })?;
         Ok(())
     };
-    #[cfg(not(target_family = "wasm"))]
-    {
-        if let Some(cells) = water_cells {
-            std::thread::scope(|scope| -> Result<(), Box<dyn Error>> {
-                let job = scope.spawn(move || write_water_cells(fs, tmpfolder, cells));
-                let scanned = scan_rest();
-                job.join().expect("water cell write panicked")?;
-                scanned
-            })?;
-        } else {
-            scan_rest()?;
-        }
-    }
-    #[cfg(target_family = "wasm")]
-    {
+    if let Some(cells) = water_cells {
+        let (written, scanned) = beside(move || write_water_cells(fs, tmpfolder, cells), scan_rest);
+        written?;
+        scanned?;
+    } else {
         scan_rest()?;
-        if let Some(cells) = water_cells {
-            write_water_cells(fs, tmpfolder, cells)?;
-        }
     }
     // rebind the variables to be non-mut for the rest of the function
     let (firsthit, ug, ghit, greenhit, highit) = (firsthit, ug, ghit, greenhit, highit);
@@ -551,17 +572,7 @@ fn makevege_impl(
         }
         imggr1
     };
-    #[cfg(not(target_family = "wasm"))]
-    let (imgye2, imggr1) = std::thread::scope(|scope| {
-        let yellow = scope.spawn(draw_yellow);
-        let greens = draw_greens();
-        (
-            yellow.join().expect("yellow vegetation render panicked"),
-            greens,
-        )
-    });
-    #[cfg(target_family = "wasm")]
-    let (imgye2, imggr1) = (draw_yellow(), draw_greens());
+    let (imgye2, imggr1) = beside(draw_yellow, draw_greens);
 
     // drop all used resources to free memory early
     drop((top, firsthit, ghit, greenhit, highit, yhit, noyhit));
@@ -594,14 +605,7 @@ fn makevege_impl(
         }
         image
     };
-    #[cfg(not(target_family = "wasm"))]
-    let (mut imggr1, imgye2) = std::thread::scope(|scope| {
-        let greens = scope.spawn(move || filter_greens(imggr1));
-        let yellow = filter_yellow(imgye2);
-        (greens.join().expect("green median filter panicked"), yellow)
-    });
-    #[cfg(target_family = "wasm")]
-    let (mut imggr1, imgye2) = (filter_greens(imggr1), filter_yellow(imgye2));
+    let (mut imggr1, imgye2) = beside(move || filter_greens(imggr1), move || filter_yellow(imgye2));
 
     let vegetation_tiles_only =
         config.vegeonly && config.vector_output && !config.savetempfiles && !vege_bitmode;
@@ -614,37 +618,18 @@ fn makevege_impl(
                 )
                 .expect("could not save output png");
         };
-        #[cfg(not(target_family = "wasm"))]
-        std::thread::scope(|scope| {
-            let yellow = scope.spawn(|| save_png(&imgye2, "yellow.png"));
-            save_png(&imggr1, "greens.png");
-            yellow.join().expect("yellow png write panicked");
-        });
-        #[cfg(target_family = "wasm")]
-        {
-            save_png(&imgye2, "yellow.png");
-            save_png(&imggr1, "greens.png");
-        }
+        beside(
+            || save_png(&imgye2, "yellow.png"),
+            || save_png(&imggr1, "greens.png"),
+        );
     }
 
     if vege_bitmode {
         // create a new Luma image initialized with Zeros
         let mut g_img = GrayImage::new(imggr1.width(), imggr1.height());
 
-        // modify pixels of the new image based on the green shades
         for (pixel, out) in imggr1.pixels().zip(g_img.pixels_mut()) {
-            // if pixel is background, just skip (already initialized to 0)
-            if *pixel == PaletteColorEnum::BackgroundWhite.to_color() {
-                continue;
-            }
-
-            // else, find the corresponding green shade and set the output pixel
-            for idx in 0..greenshades.len() {
-                if *pixel == PaletteColorEnum::GreenShade(idx as u8).to_color() {
-                    // index starts at 2 for the first green tone
-                    *out = Luma([idx as u8 + 2]);
-                }
-            }
+            *out = Luma([pixel.green_bit_value()]);
         }
 
         g_img
@@ -701,11 +686,7 @@ fn makevege_impl(
         .expect("could not save output png");
 
     if vegetation_tiles_only {
-        let mut writer = fs.create(tmpfolder.join("vegetation.pgw"))?;
-        write!(
-            &mut writer,
-            "1.0\r\n0.0\r\n0.0\r\n-1.0\r\n{xmin}\r\n{ymax}\r\n"
-        )?;
+        write_vegetation_pgw(fs, tmpfolder, xmin, ymax)?;
         return Ok(());
     }
 
@@ -774,77 +755,36 @@ fn makevege_impl(
     let top_f32 = extent_y as f32;
     let ww = w_block as f32 * bf32;
     let hh = hf32 * bf32;
-    let mut x = 0.0_f32;
-
     let mut imgug = PalettedImage::new(
         (w_block as f64 * block * PX_PER_M / scalefactor) as u32,
         (h_block as f64 * block * PX_PER_M / scalefactor) as u32,
         PaletteColorEnum::Transparent.to_color(),
     );
     let mut img_ug_bit = GrayImage::new(img_width, img_height);
-    loop {
-        if x >= ww {
-            break;
-        }
+    let mut x = 0.0_f32;
+    while x < ww {
         let mut y = 0.0_f32;
-        loop {
-            if y >= hh {
-                break;
-            }
+        while y < hh {
             let xx = (x / bf32 / step) as usize;
             let yy = (y / bf32 / step) as usize;
 
             let ug_entry = &ug[(xx, yy)];
             let value =
                 ug_entry.ug as f64 / (ug_entry.ug as f64 + ug_entry.ugg as f64 + RATIO_EPSILON);
+            let stripe_top = tmpfactor * (top_f32 - y - bf32 * 3.0);
+            let stripe_bottom = tmpfactor * (top_f32 - y + bf32 * 3.0);
             if value > uglimit {
-                draw_line_segment_mut(
+                undergrowth_pair(
                     &mut imgug,
-                    (
-                        tmpfactor * (x + bf32 * 3.0),
-                        tmpfactor * (top_f32 - y - bf32 * 3.0),
-                    ),
-                    (
-                        tmpfactor * (x + bf32 * 3.0),
-                        tmpfactor * (top_f32 - y + bf32 * 3.0),
-                    ),
-                    PaletteColorEnum::Undergrowth.to_color(),
+                    tmpfactor * (x + bf32 * 3.0),
+                    stripe_top,
+                    stripe_bottom,
                 );
-                draw_line_segment_mut(
+                undergrowth_pair(
                     &mut imgug,
-                    (
-                        tmpfactor * (x + bf32 * 3.0) + 1.0,
-                        tmpfactor * (top_f32 - y - bf32 * 3.0),
-                    ),
-                    (
-                        tmpfactor * (x + bf32 * 3.0) + 1.0,
-                        tmpfactor * (top_f32 - y + bf32 * 3.0),
-                    ),
-                    PaletteColorEnum::Undergrowth.to_color(),
-                );
-                draw_line_segment_mut(
-                    &mut imgug,
-                    (
-                        tmpfactor * (x - bf32 * 3.0),
-                        tmpfactor * (top_f32 - y - bf32 * 3.0),
-                    ),
-                    (
-                        tmpfactor * (x - bf32 * 3.0),
-                        tmpfactor * (top_f32 - y + bf32 * 3.0),
-                    ),
-                    PaletteColorEnum::Undergrowth.to_color(),
-                );
-                draw_line_segment_mut(
-                    &mut imgug,
-                    (
-                        tmpfactor * (x - bf32 * 3.0) + 1.0,
-                        tmpfactor * (top_f32 - y - bf32 * 3.0),
-                    ),
-                    (
-                        tmpfactor * (x - bf32 * 3.0) + 1.0,
-                        tmpfactor * (top_f32 - y + bf32 * 3.0),
-                    ),
-                    PaletteColorEnum::Undergrowth.to_color(),
+                    tmpfactor * (x - bf32 * 3.0),
+                    stripe_top,
+                    stripe_bottom,
                 );
 
                 if vege_bitmode {
@@ -852,18 +792,7 @@ fn makevege_impl(
                 }
             }
             if value > uglimit2 {
-                draw_line_segment_mut(
-                    &mut imgug,
-                    (tmpfactor * x, tmpfactor * (top_f32 - y - bf32 * 3.0)),
-                    (tmpfactor * x, tmpfactor * (top_f32 - y + bf32 * 3.0)),
-                    PaletteColorEnum::Undergrowth.to_color(),
-                );
-                draw_line_segment_mut(
-                    &mut imgug,
-                    (tmpfactor * x + 1.0, tmpfactor * (top_f32 - y - bf32 * 3.0)),
-                    (tmpfactor * x + 1.0, tmpfactor * (top_f32 - y + bf32 * 3.0)),
-                    PaletteColorEnum::Undergrowth.to_color(),
-                );
+                undergrowth_pair(&mut imgug, tmpfactor * x, stripe_top, stripe_bottom);
 
                 if vege_bitmode {
                     draw_undergrowth_bit(&mut img_ug_bit, x, top_f32 - y, bf32, tmpfactor, 0x02)
@@ -910,14 +839,7 @@ fn makevege_impl(
     )
     .expect("Cannot write pgw file");
 
-    let mut writer = fs
-        .create(tmpfolder.join("vegetation.pgw"))
-        .expect("cannot create pgw file");
-    write!(
-        &mut writer,
-        "1.0\r\n0.0\r\n0.0\r\n-1.0\r\n{xmin}\r\n{ymax}\r\n"
-    )
-    .expect("Cannot write pgw file");
+    write_vegetation_pgw(fs, tmpfolder, xmin, ymax).expect("Cannot write pgw file");
 
     info!("Done");
     Ok(())

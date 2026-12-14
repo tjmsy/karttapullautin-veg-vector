@@ -206,7 +206,26 @@ fn green_shade_color(greentone: f64, count: usize, index: usize) -> Rgba<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PaletteColor, green_shade_color};
+    use super::{PaletteColor, PaletteColorEnum, green_shade_color};
+
+    #[test]
+    fn green_bit_values_are_two_above_the_shade_number() {
+        assert_eq!(
+            PaletteColorEnum::BackgroundWhite
+                .to_color()
+                .green_bit_value(),
+            0
+        );
+        assert_eq!(PaletteColorEnum::Yellow2.to_color().green_bit_value(), 0);
+        for shade in [0, 1, 6, 63] {
+            assert_eq!(
+                PaletteColorEnum::GreenShade(shade)
+                    .to_color()
+                    .green_bit_value(),
+                shade + 2
+            );
+        }
+    }
 
     #[test]
     fn one_green_shade_uses_the_first_gradient_color_without_dividing_by_zero() {
@@ -259,6 +278,18 @@ pub enum PaletteColorEnum {
     /// A shade of green used for vegetation. Number of shades are configured by the config. Maximum
     /// 64 shades, so we have to reserve 64 colors for this.
     GreenShade(u8),
+}
+
+impl PaletteColor {
+    /// `greens_bit.png` stores 0 outside a green shade and `shade + 2` for shade 0.
+    pub(crate) fn green_bit_value(self) -> u8 {
+        let index = self.0.0[0];
+        if index >= GREEN_SHADE_PALETTE_OFFSET {
+            index - GREEN_SHADE_PALETTE_OFFSET + 2
+        } else {
+            0
+        }
+    }
 }
 
 impl PaletteColorEnum {
