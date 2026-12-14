@@ -26,7 +26,6 @@ use crate::constants::{
 use crate::contours;
 use crate::crop;
 use crate::io::fs::FileSystem;
-use crate::io::heightmap::HeightMap;
 use crate::io::xyz::XyzInternalWriter;
 use crate::io::xyz::XyzRecord;
 use crate::knolls;
@@ -90,7 +89,7 @@ const SHAPEFILE_FEATURE_DISABLED: &str =
 /// Launches threads and coordinates the logic for processing multiple files in parallell.
 /// When it returns, all files have been processed and output files have been generated according to
 /// the Config.
-pub fn launch_threads<F: FileSystem + Send + Clone + 'static>(
+pub fn launch_threads<F: FileSystem + Send + Sync + Clone + 'static>(
     fs: F,
     config: Arc<Config>,
     zip_files: &[String],
@@ -98,7 +97,7 @@ pub fn launch_threads<F: FileSystem + Send + Clone + 'static>(
     launch_threads_for_targets(fs, config, zip_files, None)
 }
 
-pub fn launch_threads_for_targets<F: FileSystem + Send + Clone + 'static>(
+pub fn launch_threads_for_targets<F: FileSystem + Send + Sync + Clone + 'static>(
     fs: F,
     config: Arc<Config>,
     zip_files: &[String],
@@ -666,7 +665,7 @@ fn checked_image_dimension(pixels: f64) -> anyhow::Result<u32> {
 }
 
 pub fn process_tile(
-    fs: &impl FileSystem,
+    fs: &(impl FileSystem + Sync),
     config: &Config,
     thread: &String,
     tmpfolder: &Path,
@@ -685,7 +684,7 @@ pub fn process_tile(
 }
 
 fn process_tile_inner(
-    fs: &impl FileSystem,
+    fs: &(impl FileSystem + Sync),
     config: &Config,
     thread: &String,
     tmpfolder: &Path,
@@ -854,38 +853,7 @@ fn process_tile_inner(
         vegeonly && !cliffsonly && !contoursonly,
     )
     .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    let keep_heightmap_in_memory = vegeonly && config.vector_output && !config.savetempfiles;
-    if !keep_heightmap_in_memory {
-        xyz_03
-            .to_file(
-                fs,
-                tmpfolder.join(if vegeonly { "xyz2.hmap" } else { "xyz_03.hmap" }),
-            )
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    }
-
-    if !(vegeonly || cliffsonly) {
-        contours::heightmap2contours(
-            fs,
-            tmpfolder,
-            scalefactor * 0.3,
-            &xyz_03,
-            "contours03.dxf.bin", // dxf curves generated from the heightmap
-            config.output_dxf,
-        )
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    }
-    let retained_heightmap = if keep_heightmap_in_memory {
-        Some(xyz_03)
-    } else {
-        None
-    };
-
-    // copy the generated heightmap
-    if !vegeonly {
-        fs.copy(tmpfolder.join("xyz_03.hmap"), tmpfolder.join("xyz2.hmap"))?;
-    }
-
+    let save_heightmap = !(vegeonly && config.vector_output && !config.savetempfiles);
     let &Config {
         contour_interval,
         basemapcontours,
@@ -893,37 +861,99 @@ fn process_tile_inner(
     } = config;
     let halfinterval = contour_interval / 2.0 * scalefactor;
 
-    if !vegeonly && !cliffsonly {
-        if basemapcontours != 0.0 {
-            info!("Basemap contours");
-            let xyz2 = HeightMap::from_file(fs, tmpfolder.join("xyz2.hmap"))
-                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    // Persisting the grid only copies bytes. Contours, knolls and vegetation read the
+    // in-memory grid, so they do not wait for those files.
+    let primary_path = tmpfolder.join(if vegeonly { "xyz2.hmap" } else { "xyz_03.hmap" });
+    let secondary_path = tmpfolder.join("xyz2.hmap");
+    std::thread::scope(|scope| -> anyhow::Result<()> {
+        let primary_save = save_heightmap.then(|| {
+            scope.spawn(|| {
+                xyz_03
+                    .to_file(fs, &primary_path)
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))
+            })
+        });
+        let secondary_save = (save_heightmap && !vegeonly).then(|| {
+            scope.spawn(|| {
+                xyz_03
+                    .to_file(fs, &secondary_path)
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))
+            })
+        });
+
+        if !(vegeonly || cliffsonly) {
             contours::heightmap2contours(
                 fs,
                 tmpfolder,
-                basemapcontours,
-                &xyz2,
-                "basemap.dxf.bin", // generate dxf contours
+                scalefactor * 0.3,
+                &xyz_03,
+                "contours03.dxf.bin", // dxf curves generated from the heightmap
                 config.output_dxf,
             )
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         }
-        if !skipknolldetection {
-            info!("Knoll detection part 2");
-            timing.start_section("knoll detection part 2");
-            knolls::knolldetector(fs, config, tmpfolder)?;
+
+        if !vegeonly && !cliffsonly {
+            if basemapcontours != 0.0 {
+                info!("Basemap contours");
+                contours::heightmap2contours(
+                    fs,
+                    tmpfolder,
+                    basemapcontours,
+                    &xyz_03,
+                    "basemap.dxf.bin", // generate dxf contours
+                    config.output_dxf,
+                )
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            }
+            if !skipknolldetection {
+                info!("Knoll detection part 2");
+                timing.start_section("knoll detection part 2");
+                knolls::knolldetector_with_heightmap(fs, config, tmpfolder, Some(&xyz_03))?;
+            }
         }
+
+        if vegeonly && !cliffsonly && !contoursonly {
+            info!("Vegetation generation");
+            timing.start_section("vegetation generation");
+            let make_vegetation = if config.vector_output {
+                vegetation::makevege_with_water(
+                    fs,
+                    config,
+                    tmpfolder,
+                    Some(&xyz_03),
+                    retained_points.as_deref(),
+                )
+            } else {
+                vegetation::makevege_reusing_points(
+                    fs,
+                    config,
+                    tmpfolder,
+                    Some(&xyz_03),
+                    retained_points.as_deref(),
+                )
+            };
+            make_vegetation.map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        }
+
+        if let Some(save) = primary_save {
+            save.join().expect("heightmap write panicked")?;
+        }
+        if let Some(save) = secondary_save {
+            save.join().expect("heightmap write panicked")?;
+        }
+        Ok(())
+    })?;
+
+    if !vegeonly && !cliffsonly {
         info!("Contour generation part 1");
         timing.start_section("contour generation part 1");
-        knolls::xyzknolls(fs, config, tmpfolder)
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?; // modifies the heightmap (but does not change dimensions
-
-        info!("Contour generation part 2");
-        timing.start_section("contour generation part 2");
         if !skipknolldetection {
-            // contours 2.5
-            let xyz_knolls = HeightMap::from_file(fs, tmpfolder.join("xyz_knolls.hmap"))
+            // Smooth and raise knolls in the grid we already have, then contour that result.
+            let xyz_knolls = knolls::xyzknolls_with_heightmap(fs, config, tmpfolder, Some(xyz_03))
                 .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            info!("Contour generation part 2");
+            timing.start_section("contour generation part 2");
             contours::heightmap2contours(
                 fs,
                 tmpfolder,
@@ -933,23 +963,27 @@ fn process_tile_inner(
                 config.output_dxf,
             )
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        } else {
-            let hmap = contours::xyz2heightmap(fs, config, tmpfolder, "xyztemp.xyz.bin")
+            info!("Contour generation part 3");
+            timing.start_section("contour generation part 3");
+            merge::smoothjoin_with_heightmap(fs, config, tmpfolder, Some(&xyz_knolls))
                 .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        } else {
+            info!("Contour generation part 2");
+            timing.start_section("contour generation part 2");
             contours::heightmap2contours(
                 fs,
                 tmpfolder,
                 halfinterval,
-                &hmap,
+                &xyz_03,
                 "out.dxf.bin", // generate dxf curves
                 config.output_dxf,
             )
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            info!("Contour generation part 3");
+            timing.start_section("contour generation part 3");
+            merge::smoothjoin(fs, config, tmpfolder)
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         }
-        info!("Contour generation part 3");
-        timing.start_section("contour generation part 3");
-        merge::smoothjoin(fs, config, tmpfolder)
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
 
         info!("Contour generation part 4");
         timing.start_section("contour generation part 4");
@@ -957,29 +991,11 @@ fn process_tile_inner(
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     }
 
-    if !cliffsonly && !contoursonly {
+    if !cliffsonly && !contoursonly && !vegeonly {
         info!("Vegetation generation");
         timing.start_section("vegetation generation");
-        let make_vegetation = if config.vector_output && vegeonly {
-            vegetation::makevege_with_water(
-                fs,
-                config,
-                tmpfolder,
-                retained_heightmap.as_ref(),
-                retained_points.as_deref(),
-            )
-        } else if vegeonly {
-            vegetation::makevege_reusing_points(
-                fs,
-                config,
-                tmpfolder,
-                None,
-                retained_points.as_deref(),
-            )
-        } else {
-            vegetation::makevege(fs, config, tmpfolder)
-        };
-        make_vegetation.map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        vegetation::makevege(fs, config, tmpfolder)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     }
 
     if !vegeonly && !contoursonly {
@@ -1048,7 +1064,7 @@ fn process_tile_inner(
 
 pub fn batch_process<T: Into<PreparedTile>>(
     conf: &Config,
-    fs: &impl FileSystem,
+    fs: &(impl FileSystem + Sync),
     thread: &String,
     has_zip: bool,
     plan: Arc<Plan>,

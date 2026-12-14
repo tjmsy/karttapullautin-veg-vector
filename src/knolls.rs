@@ -287,6 +287,15 @@ pub fn knolldetector(
     config: &Config,
     tmpfolder: &Path,
 ) -> anyhow::Result<()> {
+    knolldetector_with_heightmap(fs, config, tmpfolder, None)
+}
+
+pub(crate) fn knolldetector_with_heightmap(
+    fs: &impl FileSystem,
+    config: &Config,
+    tmpfolder: &Path,
+    heightmap: Option<&HeightMap>,
+) -> anyhow::Result<()> {
     info!("Detecting knolls...");
     let scalefactor = config.scalefactor;
     let contour_interval = config.contour_interval;
@@ -297,8 +306,14 @@ pub fn knolldetector(
 
     let interval = 0.3 * scalefactor;
 
-    let heightmap_in = tmpfolder.join("xyz_03.hmap");
-    let hmap = HeightMap::from_bytes(&mut fs.open(heightmap_in)?)?;
+    let loaded_heightmap;
+    let hmap = if let Some(heightmap) = heightmap {
+        heightmap
+    } else {
+        let heightmap_in = tmpfolder.join("xyz_03.hmap");
+        loaded_heightmap = HeightMap::from_bytes(&mut fs.open(heightmap_in)?)?;
+        &loaded_heightmap
+    };
 
     // in world coordinates
     let xstart = hmap.xoffset;
@@ -1037,15 +1052,29 @@ pub fn xyzknolls(
     config: &Config,
     tmpfolder: &Path,
 ) -> Result<(), Box<dyn Error>> {
+    xyzknolls_with_heightmap(fs, config, tmpfolder, None)?;
+    Ok(())
+}
+
+pub(crate) fn xyzknolls_with_heightmap(
+    fs: &impl FileSystem,
+    config: &Config,
+    tmpfolder: &Path,
+    source: Option<HeightMap>,
+) -> Result<HeightMap, Box<dyn Error>> {
     info!("Identifying knolls...");
     let scalefactor = config.scalefactor;
     let contour_interval = config.contour_interval;
 
     let interval = contour_interval / 2.0 * scalefactor;
 
-    // load the binary file
-    let heightmap_in = tmpfolder.join("xyz_03.hmap");
-    let hmap = HeightMap::from_bytes(&mut fs.open(heightmap_in)?)?;
+    let hmap = match source {
+        Some(heightmap) => heightmap,
+        None => {
+            let heightmap_in = tmpfolder.join("xyz_03.hmap");
+            HeightMap::from_bytes(&mut fs.open(heightmap_in)?)?
+        }
+    };
 
     let xmax = hmap.grid.width().saturating_sub(1);
     let ymax = hmap.grid.height().saturating_sub(1);
@@ -1203,7 +1232,7 @@ pub fn xyzknolls(
     xyz2.to_bytes(&mut writer)?;
 
     info!("Done");
-    Ok(())
+    Ok(xyz2)
 }
 
 #[cfg(test)]

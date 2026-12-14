@@ -537,6 +537,15 @@ pub fn smoothjoin(
     config: &Config,
     tmpfolder: &Path,
 ) -> Result<(), Box<dyn Error>> {
+    smoothjoin_with_heightmap(fs, config, tmpfolder, None)
+}
+
+pub(crate) fn smoothjoin_with_heightmap(
+    fs: &impl FileSystem,
+    config: &Config,
+    tmpfolder: &Path,
+    heightmap: Option<&HeightMap>,
+) -> Result<(), Box<dyn Error>> {
     info!("Smooth curves...");
 
     let &Config {
@@ -558,8 +567,14 @@ pub fn smoothjoin(
 
     let interval = halfinterval;
 
-    let heightmap_in = tmpfolder.join("xyz_knolls.hmap");
-    let hmap = HeightMap::from_bytes(&mut fs.open(heightmap_in)?)?;
+    let loaded_heightmap;
+    let hmap = if let Some(heightmap) = heightmap {
+        heightmap
+    } else {
+        let heightmap_in = tmpfolder.join("xyz_knolls.hmap");
+        loaded_heightmap = HeightMap::from_bytes(&mut fs.open(heightmap_in)?)?;
+        &loaded_heightmap
+    };
 
     // in world coordinates
     let xstart = hmap.xoffset;
@@ -567,7 +582,7 @@ pub fn smoothjoin(
     let size = hmap.scale;
     let xmax = (hmap.grid.width() - 1) as u64;
     let ymax = (hmap.grid.height() - 1) as u64;
-    let xyz = hmap.grid;
+    let xyz = &hmap.grid;
 
     let mut steepness = Vec2D::new((xmax + 1) as usize, (ymax + 1) as usize, f64::NAN);
 
