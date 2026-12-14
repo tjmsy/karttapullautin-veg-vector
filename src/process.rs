@@ -202,6 +202,7 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Sync + Clone + 'static>
         let mut rng = rand::rng();
         let randdist = rand::distr::Bernoulli::new(thinfactor)?;
         let profile_extract = std::env::var_os("PULLAUTA_PROFILE_EXTRACT").is_some();
+        let mut staged_write_time = HashMap::<InputFileIndex, Duration>::default();
         let extract_pool = if config.extract_threads > 1 {
             Some(
                 rayon::ThreadPoolBuilder::new()
@@ -376,7 +377,9 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Sync + Clone + 'static>
                                     };
                                     writer.write_records(&routed_sets[index])?;
                                     if let Some(started) = write_started {
-                                        write_time += started.elapsed();
+                                        let elapsed = started.elapsed();
+                                        write_time += elapsed;
+                                        *staged_write_time.entry(*to_i).or_default() += elapsed;
                                     }
                                 }
                             } else {
@@ -445,7 +448,9 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Sync + Clone + 'static>
                                     // write all at once
                                     writer.write_records(&records)?;
                                     if let Some(started) = write_started {
-                                        write_time += started.elapsed();
+                                        let elapsed = started.elapsed();
+                                        write_time += elapsed;
+                                        *staged_write_time.entry(to_i).or_default() += elapsed;
                                     }
                                 }
                             }
@@ -481,21 +486,20 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Sync + Clone + 'static>
                             anyhow::bail!("Internal error: missing writer for tile {tile:?}");
                         };
                         let finalize_time = finalize_started.map(|started| started.elapsed());
-                        let staging_path = &plan.get_input_file(tile).staging_path;
-                        let staging_bytes = if profile_extract {
-                            Some(fs.file_size(staging_path)?)
-                        } else {
-                            None
-                        };
+                        let bounds = bounds_by_tile.remove(&tile).unwrap_or_default();
+                        let staging_bytes = profile_extract
+                            .then(|| fs.file_size(&plan.get_input_file(tile).staging_path))
+                            .transpose()?;
 
                         // finally post output file for processing!
                         // This will block the main thread if the queue is full to provide backpressure.
                         let queue_started = profile_extract.then(Instant::now);
                         tx.push(PreparedTile {
                             tile,
-                            bounds: Some(bounds_by_tile.remove(&tile).unwrap_or_default()),
+                            bounds: Some(bounds),
                         });
                         if let Some(started) = finalize_started {
+                            let payload_bytes = bounds.count as u64 * size_of::<XyzRecord>() as u64;
                             debug!(
                                 "[extract profile] staged_tile={tile:?} bytes={} finalize={:.3?} queue_wait={:.3?} total={:.3?}",
                                 staging_bytes.unwrap_or_default(),
@@ -504,6 +508,16 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Sync + Clone + 'static>
                                     .map(|start| start.elapsed())
                                     .unwrap_or_default(),
                                 started.elapsed(),
+                            );
+                            info!(
+                                "[point cloud profile] stage input={:?} points={} payload_bytes={} limit_bytes={} over_limit={} write_us={} finalize_us={}",
+                                plan.get_input_file(tile).path,
+                                bounds.count,
+                                payload_bytes,
+                                contours::REUSABLE_POINT_MAX_BYTES,
+                                payload_bytes > contours::REUSABLE_POINT_MAX_BYTES,
+                                staged_write_time.remove(&tile).unwrap_or_default().as_micros(),
+                                finalize_time.unwrap_or_default().as_micros(),
                             );
                         }
                     }
@@ -1308,9 +1322,15 @@ pub fn batch_process<T: Into<PreparedTile>>(
     let Config { batchoutfolder, .. } = conf;
 
     let mut worker_error = None;
+    let profile_extract = std::env::var_os("PULLAUTA_PROFILE_EXTRACT").is_some();
     // Keep draining the queue after a failed tile so the producer cannot block
     // forever when all workers have encountered an error.
-    while let Some(prepared) = rx.pop() {
+    loop {
+        let wait_started = profile_extract.then(Instant::now);
+        let Some(prepared) = rx.pop() else {
+            break;
+        };
+        let input_wait = wait_started.map(|started| started.elapsed());
         let prepared = prepared.into();
         let laz_path = prepared.tile;
         if worker_error.is_some() {
@@ -1367,18 +1387,32 @@ pub fn batch_process<T: Into<PreparedTile>>(
                 }
 
                 // Process the tile
-                process_tile_inner(
-                    fs,
-                    conf,
-                    thread,
-                    &tmpfolder,
-                    &tmp_filename,
-                    has_zip,
-                    ProcessTileExtras {
-                        prepared_in_place: true,
-                        bounds: prepared.bounds,
-                    },
-                )?;
+                let process = || {
+                    process_tile_inner(
+                        fs,
+                        conf,
+                        thread,
+                        &tmpfolder,
+                        &tmp_filename,
+                        has_zip,
+                        ProcessTileExtras {
+                            prepared_in_place: true,
+                            bounds: prepared.bounds,
+                        },
+                    )
+                };
+                if let Some(input_wait) = input_wait {
+                    let (result, reads) = crate::io::xyz::profile_xyz_reads(process);
+                    result?;
+                    info!(
+                        "[point cloud profile] worker input={infile:?} worker={thread} input_wait_us={} read_bytes={} read_us={}",
+                        input_wait.as_micros(),
+                        reads.bytes,
+                        reads.elapsed.as_micros(),
+                    );
+                } else {
+                    process()?;
+                }
 
                 if has_zip && !vegeonly && !cliffsonly && !contoursonly {
                     process_zip(fs, conf, thread, &tmpfolder, &[], true)?;

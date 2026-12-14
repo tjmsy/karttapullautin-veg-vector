@@ -1,11 +1,38 @@
 use crate::io::bytes::FromToBytes;
+use std::cell::Cell;
 use std::io::{Read, Seek, Write};
+use std::time::Duration;
 
 use log::debug;
 use web_time::Instant;
 
 /// The magic number that identifies a valid XYZ binary file.
 const XYZ_MAGIC: &[u8] = b"XYZB";
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct XyzReadStats {
+    pub(crate) bytes: u64,
+    pub(crate) elapsed: Duration,
+}
+
+thread_local! {
+    static XYZ_READ_STATS: Cell<Option<XyzReadStats>> = const { Cell::new(None) };
+}
+
+/// Count XYZ record reads on this thread, including any scans of a file that
+/// was too large to retain. The previous state is restored even on unwind.
+pub(crate) fn profile_xyz_reads<T>(run: impl FnOnce() -> T) -> (T, XyzReadStats) {
+    struct Restore(Option<XyzReadStats>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            XYZ_READ_STATS.set(self.0);
+        }
+    }
+
+    let _restore = Restore(XYZ_READ_STATS.replace(Some(XyzReadStats::default())));
+    let result = run();
+    (result, XYZ_READ_STATS.get().unwrap_or_default())
+}
 
 /// A single record of an observed laser data point needed by the algorithms.
 #[derive(Debug, Clone, Copy, Default, PartialEq, bytemuck::NoUninit, bytemuck::AnyBitPattern)]
@@ -109,6 +136,7 @@ pub struct XyzInternalReader<R: Read> {
     // for stats
     start: Option<Instant>,
     buffer: Vec<XyzRecord>,
+    profile_reads: bool,
 }
 
 impl<R: Read> XyzInternalReader<R> {
@@ -131,6 +159,7 @@ impl<R: Read> XyzInternalReader<R> {
             records_read: 0,
             start: None,
             buffer: Vec::with_capacity(READ_CHUNK_RECORDS),
+            profile_reads: XYZ_READ_STATS.get().is_some(),
         })
     }
 
@@ -170,7 +199,17 @@ impl<R: Read> XyzInternalReader<R> {
         // treat buffer as mutable slice of bytes
         let records_buffer = &mut self.buffer[..records_to_read];
         let buffer: &mut [u8] = bytemuck::cast_slice_mut(records_buffer);
-        self.inner.read_exact(buffer)?;
+        if self.profile_reads {
+            let started = Instant::now();
+            self.inner.read_exact(buffer)?;
+            if let Some(mut stats) = XYZ_READ_STATS.get() {
+                stats.bytes += buffer.len() as u64;
+                stats.elapsed += started.elapsed();
+                XYZ_READ_STATS.set(Some(stats));
+            }
+        } else {
+            self.inner.read_exact(buffer)?;
+        }
         self.records_read += records_to_read as u64;
 
         // return reference to it

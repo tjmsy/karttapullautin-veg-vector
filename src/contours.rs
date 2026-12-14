@@ -70,11 +70,12 @@ impl PointBounds {
     }
 }
 
-/// Keep a point cloud for a later pass only when the copy stays within 512 MB.
+pub(crate) const REUSABLE_POINT_MAX_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Keep a point cloud for a later pass only when the copy stays within 512 MiB.
 pub(crate) fn reusable_point_capacity(count: u64) -> Option<usize> {
-    const MAX_BYTES: u64 = 512 * 1024 * 1024;
     let bytes = count.saturating_mul(size_of::<XyzRecord>() as u64);
-    if bytes == 0 || bytes > MAX_BYTES || count > usize::MAX as u64 {
+    if bytes == 0 || bytes > REUSABLE_POINT_MAX_BYTES || count > usize::MAX as u64 {
         None
     } else {
         Some(count as usize)
