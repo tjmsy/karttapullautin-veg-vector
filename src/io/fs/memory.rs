@@ -166,39 +166,14 @@ struct Root(Directory);
 impl Root {
     /// Traverse the file system to find the directory at the given path.
     fn get_directory(&self, path: impl AsRef<Path>) -> Result<&Directory, io::Error> {
-        let path = path.as_ref();
-        let mut dir: &Directory = &self.0;
-        for name in &self.resolve_path(path)? {
-            dir = match dir.subdirs.get(name) {
-                Some(subdir) => subdir,
-                None => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "directory not found",
-                    ));
-                }
-            };
-        }
-        Ok(dir)
+        let parts = self.resolve_path(path.as_ref())?;
+        self.0.descend(&parts)
     }
 
     /// Traverse the file system to find the mutable directory at the given path.
     fn get_directory_mut(&mut self, path: impl AsRef<Path>) -> Result<&mut Directory, io::Error> {
-        let path = path.as_ref();
-        let parts = self.resolve_path(path)?;
-        let mut dir: &mut Directory = &mut self.0;
-        for name in &parts {
-            dir = match dir.subdirs.get_mut(name) {
-                Some(subdir) => subdir,
-                None => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "directory not found",
-                    ));
-                }
-            };
-        }
-        Ok(dir)
+        let parts = self.resolve_path(path.as_ref())?;
+        self.0.descend_mut(&parts)
     }
 
     /// Resolve a path to the directory names under the single virtual root.
@@ -241,6 +216,30 @@ fn canonical_file_path(root: &Root, path: &Path) -> Result<Vec<String>, io::Erro
 struct Directory {
     subdirs: HashMap<String, Directory>,
     files: HashMap<String, FileEntry>,
+}
+
+impl Directory {
+    fn descend(&self, names: &[String]) -> Result<&Directory, io::Error> {
+        let mut dir = self;
+        for name in names {
+            dir = dir
+                .subdirs
+                .get(name)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "directory not found"))?;
+        }
+        Ok(dir)
+    }
+
+    fn descend_mut(&mut self, names: &[String]) -> Result<&mut Directory, io::Error> {
+        let mut dir = self;
+        for name in names {
+            dir = dir
+                .subdirs
+                .get_mut(name)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "directory not found"))?;
+        }
+        Ok(dir)
+    }
 }
 
 /// Get the parent directory of a file or directory path.
