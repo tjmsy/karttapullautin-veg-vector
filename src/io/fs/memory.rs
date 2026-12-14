@@ -1,4 +1,5 @@
 use super::FileSystem;
+use rayon::prelude::*;
 use rustc_hash::FxHashMap as HashMap;
 
 use core::str;
@@ -61,7 +62,8 @@ impl MemoryFileSystem {
 
     /// Write a file, or a directory tree, from the memory file system to the local file system.
     ///
-    /// Parent directories of `to_external` are created when they are missing.
+    /// Parent directories of `to_external` are created when they are missing. Files in a directory
+    /// tree are written concurrently after those directories exist.
     pub fn save_to_disk(
         &self,
         from_internal: impl AsRef<Path>,
@@ -69,27 +71,45 @@ impl MemoryFileSystem {
     ) -> io::Result<()> {
         let from_internal = from_internal.as_ref();
         let to_external = to_external.as_ref();
-        if self.is_dir(from_internal) {
-            std::fs::create_dir_all(to_external)?;
-            for child in self.list(from_internal)? {
+        if !self.is_dir(from_internal) {
+            return self.save_file(from_internal, to_external);
+        }
+
+        let mut directories = vec![(from_internal.to_path_buf(), to_external.to_path_buf())];
+        let mut files = Vec::new();
+        let mut next = 0;
+        while next < directories.len() {
+            let source = directories[next].0.clone();
+            let destination = directories[next].1.clone();
+            next += 1;
+            std::fs::create_dir_all(&destination)?;
+            for child in self.list(&source)? {
                 let name = child.file_name().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "path has no file name")
                 })?;
-                self.save_to_disk(&child, to_external.join(name))?;
+                let child_destination = destination.join(name);
+                if self.is_dir(&child) {
+                    directories.push((child, child_destination));
+                } else {
+                    files.push((child, child_destination));
+                }
             }
-            return Ok(());
         }
 
+        files
+            .into_par_iter()
+            .try_for_each(|(source, destination)| self.save_file(&source, &destination))
+    }
+
+    fn save_file(&self, from_internal: &Path, to_external: &Path) -> io::Result<()> {
+        let bytes = self.read_bytes(from_internal)?;
         if let Some(parent) = to_external.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)?;
         }
-        let mut reader = self.open(from_internal)?;
-        let mut writer = io::BufWriter::new(std::fs::File::create(to_external)?);
-        io::copy(&mut reader, &mut writer)?;
-        writer.flush()?;
-        Ok(())
+        // The bytes are already one contiguous buffer, so write them in one call.
+        std::fs::write(to_external, bytes.as_ref())
     }
 
     fn is_dir(&self, path: &Path) -> bool {
@@ -998,12 +1018,17 @@ mod test {
             .unwrap()
             .write_all(b"leaf")
             .unwrap();
+        fs.create("tree/other.txt")
+            .unwrap()
+            .write_all(b"other")
+            .unwrap();
         let tree = dir.join("tree");
         fs.save_to_disk("tree", &tree).unwrap();
         assert_eq!(
             std::fs::read(tree.join("sub").join("leaf.txt")).unwrap(),
             b"leaf"
         );
+        assert_eq!(std::fs::read(tree.join("other.txt")).unwrap(), b"other");
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
