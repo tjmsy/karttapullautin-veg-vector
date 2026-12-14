@@ -380,13 +380,6 @@ fn collect_pending(
     pending
 }
 
-fn tile_pool(threads: usize) -> anyhow::Result<rayon::ThreadPool> {
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .build()
-        .map_err(|error| anyhow::anyhow!("tile thread pool: {error}"))
-}
-
 fn encode_raw(builder: &TileBuilder, tile: &PendingTile) -> Option<EncodedTile> {
     let mut counts = LayerCounts::default();
     let bytes = builder.build_with_years(tile.x, tile.y, &tile.refs, &mut counts, tile.years)?;
@@ -445,7 +438,7 @@ pub(super) fn encode_tiles(
     if pending.is_empty() {
         return Ok(Vec::new());
     }
-    let pool = tile_pool(threads)?;
+    let pool = super::thread_pool(threads)?;
     Ok(pool.install(|| {
         pending
             .par_iter()
@@ -461,7 +454,7 @@ pub(super) fn consume_encoded_tiles(
     builder: &TileBuilder,
     zoom: u8,
     owner: Option<TileOwner>,
-    threads: usize,
+    pool: &rayon::ThreadPool,
     years: &rstar::RTree<TileRange<u16>>,
     keep_raw: bool,
     mut consume: impl FnMut(CompressedTile) -> anyhow::Result<()>,
@@ -470,7 +463,6 @@ pub(super) fn consume_encoded_tiles(
     if pending.is_empty() {
         return Ok(LayerCounts::default());
     }
-    let pool = tile_pool(threads)?;
     let width = pool.current_num_threads().max(1) * 2;
     let mut counts = LayerCounts::default();
     let encode_slice = |tiles: &[PendingTile]| -> Vec<CompressedTile> {
@@ -1022,7 +1014,8 @@ mod tests {
         let serial = encode_tiles(&builder, zoom, None, 1, &years).unwrap();
         assert!(serial.len() > 2, "the fixture must cross a batch boundary");
         let mut gzip_only = Vec::new();
-        consume_encoded_tiles(&builder, zoom, None, 1, &years, false, |tile| {
+        let pool = super::super::thread_pool(1).unwrap();
+        consume_encoded_tiles(&builder, zoom, None, &pool, &years, false, |tile| {
             assert!(tile.raw.is_none());
             gzip_only.push((tile.id, tile.raw_len, tile.gzip, tile.counts.0));
             Ok(())

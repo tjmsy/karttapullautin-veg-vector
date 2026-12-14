@@ -19,6 +19,13 @@ use features::Features;
 use log::info;
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
+
+pub(super) fn thread_pool(threads: usize) -> anyhow::Result<rayon::ThreadPool> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .map_err(|error| anyhow::anyhow!("thread pool: {error}"))
+}
 use tiler::{LayerCounts, TileBuilder};
 
 pub use pack::pack_vegetation_tiles;
@@ -75,22 +82,25 @@ pub struct BuildStats {
 }
 
 fn write_tile_file(
+    columns: &mut std::collections::HashMap<(u8, u32), PathBuf>,
     out_dir: &Path,
-    options: &BuildOptions,
     zoom: u8,
     tx: u32,
     ty: u32,
     bytes: &[u8],
 ) -> std::io::Result<()> {
-    if !options.tile_files {
-        return Ok(());
-    }
-    let dir = out_dir
-        .join("tiles")
-        .join(zoom.to_string())
-        .join(tx.to_string());
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join(format!("{ty}.pbf")), bytes)
+    let column = match columns.entry((zoom, tx)) {
+        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            let dir = out_dir
+                .join("tiles")
+                .join(zoom.to_string())
+                .join(tx.to_string());
+            std::fs::create_dir_all(&dir)?;
+            entry.insert(dir)
+        }
+    };
+    std::fs::write(column.join(format!("{ty}.pbf")), bytes)
 }
 
 /// The year of the laser scanning of a sheet: the number in `scan_year.txt` of the sheet's folder (or its `temp` folder), else the two digits
@@ -180,19 +190,15 @@ fn sheet_folders(runs: &Path) -> std::io::Result<Vec<PathBuf>> {
 fn read_sheet_features(
     sheets: &[PathBuf],
     projection: &project::Projection,
-    threads: usize,
+    pool: &rayon::ThreadPool,
 ) -> anyhow::Result<Features> {
-    if sheets.len() <= 1 || threads == 1 {
+    if sheets.len() <= 1 || pool.current_num_threads() == 1 {
         let mut features = Features::default();
         for sheet in sheets {
             features.add_sheet(&raster::temp_of(sheet), projection)?;
         }
         return Ok(features);
     }
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .build()
-        .map_err(|error| anyhow::anyhow!("sheet thread pool: {error}"))?;
     let parts: Vec<Features> = pool.install(|| {
         sheets
             .par_iter()
@@ -252,11 +258,12 @@ pub fn build(runs: &Path, out_dir: &Path, options: &BuildOptions) -> anyhow::Res
     let projection = options.crs.projection();
     let sheets = sheet_folders(runs)?;
     anyhow::ensure!(!sheets.is_empty(), "{}", no_runs_message(runs));
+    let pool = thread_pool(options.threads)?;
 
     let mut features = if options.vegetation_only {
         Features::default()
     } else {
-        read_sheet_features(&sheets, &projection, options.threads)?
+        read_sheet_features(&sheets, &projection, &pool)?
     };
     info!(
         "read {} sheets: {} contours, {} formlines, {} cliffs, {} knolls ({:.1?})",
@@ -279,15 +286,15 @@ pub fn build(runs: &Path, out_dir: &Path, options: &BuildOptions) -> anyhow::Res
                 rows,
                 Some(directory),
             )?;
-            vegetation::polygons_from_cached_strips(reader, &params, &projection, options.threads)?
+            vegetation::polygons_from_cached_strips(reader, &params, &projection, &pool)?
         } else {
-            vegetation::polygons_from_sheets(
+            vegetation::polygons_from_sheets_on(
                 &sheets,
                 options.grid_alignment,
                 rows,
                 &params,
                 &projection,
-                options.threads,
+                &pool,
             )?
         }
     } else {
@@ -296,7 +303,7 @@ pub fn build(runs: &Path, out_dir: &Path, options: &BuildOptions) -> anyhow::Res
             "vegetation mosaic: {}x{} pixels",
             mosaic.width, mosaic.height
         );
-        vegetation::polygons(mosaic, &params, &projection, options.threads)?
+        vegetation::polygons_on(mosaic, &params, &projection, &pool)?
     };
     info!(
         "vegetation: {} polygons ({:.1?})",
@@ -316,7 +323,7 @@ pub fn build(runs: &Path, out_dir: &Path, options: &BuildOptions) -> anyhow::Res
     let overview = options
         .overview_zoom
         .filter(|&z| z < options.zoom)
-        .map(|z| (z, features.overview_with_threads(options.threads)));
+        .map(|z| (z, features.overview_on(&pool)));
     if let Some((z, lighter)) = &overview {
         let years = scan_year_ranges(&sheets, &projection, *z);
         let builder = TileBuilder {
@@ -328,8 +335,8 @@ pub fn build(runs: &Path, out_dir: &Path, options: &BuildOptions) -> anyhow::Res
             out_dir,
             options,
             &builder,
-            *z,
             &years,
+            &pool,
             |tile| {
                 stats.overview_tiles += 1;
                 stats.overview_bytes += tile.raw_len;
@@ -344,11 +351,11 @@ pub fn build(runs: &Path, out_dir: &Path, options: &BuildOptions) -> anyhow::Res
         );
     }
 
-    let min_zoom = if stats.overview_tiles > 0 {
-        overview.as_ref().map_or(options.zoom, |(z, _)| *z)
-    } else {
-        options.zoom
-    };
+    let min_zoom = overview
+        .as_ref()
+        .filter(|_| stats.overview_tiles > 0)
+        .map(|(z, _)| *z)
+        .unwrap_or(options.zoom);
     drop(overview);
     let years = scan_year_ranges(&sheets, &projection, options.zoom);
     let builder = TileBuilder {
@@ -360,8 +367,8 @@ pub fn build(runs: &Path, out_dir: &Path, options: &BuildOptions) -> anyhow::Res
         out_dir,
         options,
         &builder,
-        options.zoom,
         &years,
+        &pool,
         |tile| {
             stats.tiles += 1;
             stats.tile_bytes += tile.raw_len;
@@ -399,21 +406,22 @@ fn write_encoded_tiles(
     out_dir: &Path,
     options: &BuildOptions,
     builder: &TileBuilder,
-    zoom: u8,
     years: &rstar::RTree<tiler::TileRange<u16>>,
+    pool: &rayon::ThreadPool,
     mut accept: impl FnMut(&tiler::CompressedTile),
 ) -> anyhow::Result<tiler::LayerCounts> {
+    let mut columns = std::collections::HashMap::new();
     tiler::consume_encoded_tiles(
         builder,
-        zoom,
+        builder.zoom,
         options.tile_owner,
-        options.threads,
+        pool,
         years,
         options.tile_files,
         |tile| {
             writer.write_compressed_tile(tile.id, &tile.gzip)?;
             if let Some(raw) = &tile.raw {
-                write_tile_file(out_dir, options, zoom, tile.x, tile.y, raw)?;
+                write_tile_file(&mut columns, out_dir, builder.zoom, tile.x, tile.y, raw)?;
             }
             accept(&tile);
             Ok(())

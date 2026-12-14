@@ -296,6 +296,26 @@ fn line_length(line: &LineString<f64>) -> f64 {
         .sum()
 }
 
+fn project_line(line: &LineString<f64>, projection: &Projection) -> LineString<f64> {
+    line.coords()
+        .map(|c| Coord::from(projection.to_mercator(c.x, c.y)))
+        .collect()
+}
+
+/// Douglas-Peucker in the source CRS, then project. Lines shorter than 1 m are dropped.
+fn simplified_projected(
+    points: impl IntoIterator<Item = (f64, f64)>,
+    projection: &Projection,
+) -> Option<LineString<f64>> {
+    let raw: LineString<f64> = points.into_iter().map(|(x, y)| Coord { x, y }).collect();
+    if raw.0.len() < 2 {
+        return None;
+    }
+    let simplified = raw.simplify(&LINE_SIMPLIFY_M);
+    (simplified.0.len() >= 2 && line_length(&simplified) >= 1.0)
+        .then(|| project_line(&simplified, projection))
+}
+
 impl Features {
     /// The features of the overview zoom: fewer and simpler (see `OVERVIEW_*`).
     pub fn overview(&self) -> Features {
@@ -305,10 +325,11 @@ impl Features {
     /// Same selection as [`overview`](Self::overview), simplified on `threads` threads (0 = all cores).
     /// Results stay in the source order.
     pub fn overview_with_threads(&self, threads: usize) -> Features {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()
-            .expect("overview thread pool");
+        let pool = super::thread_pool(threads).expect("overview thread pool");
+        self.overview_on(&pool)
+    }
+
+    pub(super) fn overview_on(&self, pool: &rayon::ThreadPool) -> Features {
         pool.install(|| self.overview_parallel())
     }
 
@@ -380,11 +401,6 @@ impl Features {
 
     /// Adds the layers of one sheet: `temp` is the `temp` folder of its pullautin run.
     pub fn add_sheet(&mut self, temp: &Path, projection: &Projection) -> anyhow::Result<()> {
-        let project = |line: &LineString<f64>| -> LineString<f64> {
-            line.coords()
-                .map(|c| Coord::from(projection.to_mercator(c.x, c.y)))
-                .collect()
-        };
         let read = |name: &str| -> anyhow::Result<Option<Geometry>> {
             let path = temp.join(format!("{name}.dxf.bin"));
             if !path.exists() {
@@ -400,17 +416,13 @@ impl Features {
         // contours: Polylines3 with the height
         if let Some(Geometry::Polylines3(lines)) = read("out2")? {
             for (points, (class, height)) in lines.iter() {
-                if points.len() < 2 {
+                let Some(line) =
+                    simplified_projected(points.iter().map(|p| (p.x, p.y)), projection)
+                else {
                     continue;
-                }
-                let raw: LineString<f64> =
-                    points.iter().map(|p| Coord { x: p.x, y: p.y }).collect();
-                let simplified = raw.simplify(&LINE_SIMPLIFY_M);
-                if simplified.0.len() < 2 || line_length(&simplified) < 1.0 {
-                    continue;
-                }
+                };
                 self.contour.push(LineFeature {
-                    line: project(&simplified),
+                    line,
                     props: vec![
                         ("kind", Value::Str(contour_kind(*class))),
                         ("ele", Value::Double((height * 10.0).round() / 10.0)),
@@ -421,17 +433,13 @@ impl Features {
         // formlines: Polylines2
         if let Some(Geometry::Polylines2(lines)) = read("formlines")? {
             for (points, _) in lines.iter() {
-                if points.len() < 2 {
+                let Some(line) =
+                    simplified_projected(points.iter().map(|p| (p.x, p.y)), projection)
+                else {
                     continue;
-                }
-                let raw: LineString<f64> =
-                    points.iter().map(|p| Coord { x: p.x, y: p.y }).collect();
-                let simplified = raw.simplify(&LINE_SIMPLIFY_M);
-                if simplified.0.len() < 2 || line_length(&simplified) < 1.0 {
-                    continue;
-                }
+                };
                 self.formline.push(LineFeature {
-                    line: project(&simplified),
+                    line,
                     props: Vec::new(),
                 });
             }
@@ -454,7 +462,7 @@ impl Features {
                 continue;
             }
             self.cliff.push(LineFeature {
-                line: project(&line.line),
+                line: project_line(&line.line, projection),
                 props: vec![
                     ("kind", Value::Str(line.kind)),
                     ("size", Value::Int(cliff_size_class(line.pieces))),

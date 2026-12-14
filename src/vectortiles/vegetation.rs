@@ -396,7 +396,7 @@ pub(super) fn polygons_from_cached_strips(
     mut reader: raster::BlockStripReader<'_>,
     params: &Params,
     projection: &Projection,
-    threads: usize,
+    pool: &rayon::ThreadPool,
 ) -> anyhow::Result<Vec<PolygonFeature>> {
     let (w, h, rows) = (reader.width, reader.height, reader.strip_rows);
     let origin = reader.origin();
@@ -455,16 +455,12 @@ pub(super) fn polygons_from_cached_strips(
         top: None,
         data: Vec::new(),
     };
-    let mut mask = vec![false; w];
-    let pool = polygon_pool(threads)?;
-    let mut batch = PolygonBatch::new(origin, params, projection, &pool);
+    let mut batch = PolygonBatch::new(origin, params, projection, pool);
     for (select, green) in [(is_open as fn(u8) -> bool, false), (is_green, true)] {
         let mut index = super::components::ComponentIndex::new(w);
         for y in 0..h {
-            for (cell, &class) in mask.iter_mut().zip(source.row(y)?) {
-                *cell = select(class);
-            }
-            index.push_row(&mask);
+            let row = source.row(y)?;
+            index.push_row_with(|x| select(row[x]));
         }
         for component in index.into_components(|cells| !too_small(params, cells)) {
             let start = batch.collector.emitted.len();
@@ -595,10 +591,19 @@ pub fn polygons(
     projection: &Projection,
     threads: usize,
 ) -> anyhow::Result<Vec<PolygonFeature>> {
+    polygons_on(mosaic, params, projection, &super::thread_pool(threads)?)
+}
+
+pub(super) fn polygons_on(
+    mosaic: Mosaic,
+    params: &Params,
+    projection: &Projection,
+    pool: &rayon::ThreadPool,
+) -> anyhow::Result<Vec<PolygonFeature>> {
     let origin = (mosaic.x0, mosaic.y0);
     let grid = Grid::from_mosaic(&mosaic, params);
     drop(mosaic);
-    polygons_from_grid(grid, origin, params, projection, threads)
+    polygons_from_grid(grid, origin, params, projection, pool)
 }
 
 /// Compose and reduce raster strips before running global class and component
@@ -611,8 +616,26 @@ pub fn polygons_from_sheets(
     projection: &Projection,
     threads: usize,
 ) -> anyhow::Result<Vec<PolygonFeature>> {
+    polygons_from_sheets_on(
+        folders,
+        alignment,
+        strip_rows,
+        params,
+        projection,
+        &super::thread_pool(threads)?,
+    )
+}
+
+pub(super) fn polygons_from_sheets_on(
+    folders: &[std::path::PathBuf],
+    alignment: usize,
+    strip_rows: usize,
+    params: &Params,
+    projection: &Projection,
+    pool: &rayon::ThreadPool,
+) -> anyhow::Result<Vec<PolygonFeature>> {
     let blocks = raster::read_block_grid(folders, alignment, params.block, strip_rows)?;
-    polygons_from_blocks(blocks, strip_rows, params, projection, threads)
+    polygons_from_blocks(blocks, strip_rows, params, projection, pool)
 }
 
 pub(super) fn polygons_from_blocks(
@@ -620,11 +643,11 @@ pub(super) fn polygons_from_blocks(
     strip_rows: usize,
     params: &Params,
     projection: &Projection,
-    threads: usize,
+    pool: &rayon::ThreadPool,
 ) -> anyhow::Result<Vec<PolygonFeature>> {
     let origin = (blocks.x0, blocks.y0);
     let grid = Grid::prepare_in_strips(blocks, strip_rows, params);
-    polygons_from_grid(grid, origin, params, projection, threads)
+    polygons_from_grid(grid, origin, params, projection, pool)
 }
 
 fn polygons_from_grid(
@@ -632,10 +655,9 @@ fn polygons_from_grid(
     origin: (i64, i64),
     params: &Params,
     projection: &Projection,
-    threads: usize,
+    pool: &rayon::ThreadPool,
 ) -> anyhow::Result<Vec<PolygonFeature>> {
-    let pool = polygon_pool(threads)?;
-    let mut batch = PolygonBatch::new(origin, params, projection, &pool);
+    let mut batch = PolygonBatch::new(origin, params, projection, pool);
     let keep = |cells| !too_small(params, cells);
 
     // open land first, no nesting. Masks are built one component at a time.
@@ -721,10 +743,6 @@ impl<'a> PolygonBatch<'a> {
         self.collector.emitted.clear();
         self.mask_bytes = 0;
     }
-}
-
-fn polygon_pool(threads: usize) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
-    rayon::ThreadPoolBuilder::new().num_threads(threads).build()
 }
 
 fn render_polygons(
