@@ -131,6 +131,12 @@ impl Root {
     }
 }
 
+fn canonical_file_path(root: &Root, path: &Path) -> Result<Vec<String>, io::Error> {
+    let mut parts = root.resolve_path(file_parent(path)?)?;
+    parts.push(file_name(path)?);
+    Ok(parts)
+}
+
 #[derive(Debug, Default)]
 struct Directory {
     subdirs: HashMap<String, Directory>,
@@ -478,7 +484,21 @@ impl FileSystem for MemoryFileSystem {
     }
 
     fn rename(&self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<(), io::Error> {
-        self.copy(&from, to)?;
+        let from = from.as_ref();
+        let to = to.as_ref();
+        {
+            let root = self.root.read().expect("root lock poisoned");
+            if canonical_file_path(&root, from)? == canonical_file_path(&root, to)? {
+                let parent = file_parent(from)?;
+                let dir = root.get_directory(parent)?;
+                let name = file_name(from)?;
+                if !dir.files.contains_key(&name) {
+                    return Err(io::Error::new(io::ErrorKind::NotFound, "file not found"));
+                }
+                return Ok(());
+            }
+        }
+        self.copy(from, to)?;
         self.remove_file(from)?;
         Ok(())
     }
@@ -825,6 +845,20 @@ mod test {
 
         let read = fs.read_to_string(path2).unwrap();
         assert_eq!(read, content);
+    }
+
+    #[test]
+    fn renaming_a_file_onto_itself_keeps_the_contents() {
+        let fs = MemoryFileSystem::new();
+        fs.create("dir/../file.txt")
+            .unwrap()
+            .write_all(b"kept")
+            .unwrap();
+
+        fs.rename("file.txt", "dir/../file.txt").unwrap();
+
+        assert_eq!(fs.read_to_string("file.txt").unwrap(), "kept");
+        assert!(fs.rename("missing.txt", "missing.txt").is_err());
     }
 
     #[test]
