@@ -1,4 +1,5 @@
 use log::info;
+use rayon::prelude::*;
 use rustc_hash::FxHashMap as HashMap;
 use std::error::Error;
 use std::path::Path;
@@ -518,7 +519,9 @@ pub fn heightmap2contours(
 /// Returns a vector of polylines, each represented as a vector of (x, y) tuples in
 /// grid-coordinates.
 /// For now the returned polylines are not annotated with their height.
-/// Note: this will Clone the provided `heightmap`.
+///
+/// Elevations that land on a contour are nudged while reading. Contour levels are
+/// independent, so they are traced together and concatenated in level order.
 pub fn grid2contours(
     heightmap: &Vec2D<f64>,
     cinterval: f64,
@@ -527,30 +530,12 @@ pub fn grid2contours(
         cinterval.is_finite() && cinterval > 0.0,
         "contour interval must be a finite positive number"
     );
-    // clone the heightmap so that we can perform the correction below
-    let mut avg_alt = heightmap.clone();
-
-    // As per https://github.com/karttapullautin/karttapullautin/discussions/154#discussioncomment-11393907
-    // If elevation grid point elavion equals with contour interval steps you will get contour topology issues
-    // (crossing/touching contours). This was implemented to avoid that. 0.02 (two centimeters) is just a random
-    // small number to avoid that issue, insignificant enough to matter, but big buffer enough to hopefully make
-    // it not get back to "bad value" for it getting rounded somewhere. Sure, it could be some fraction of
-    // contour interval, but in real world 2 cm is insignificant enough.
-    for (_, _, ele) in avg_alt.iter_mut() {
-        let temp: f64 = (*ele / cinterval + 0.5).floor() * cinterval;
-        if (*ele - temp).abs() < ELEVATION_SNAP_M {
-            if *ele - temp < 0.0 {
-                *ele = temp - ELEVATION_SNAP_M;
-            } else {
-                *ele = temp + ELEVATION_SNAP_M;
-            }
-        }
-    }
 
     // compute hmin and hmax
     let mut hmin: f64 = f64::MAX;
     let mut hmax: f64 = f64::MIN;
-    for (_, _, h) in avg_alt.iter() {
+    for (_, _, h) in heightmap.iter() {
+        let h = elevation_snap(h, cinterval);
         if h < hmin {
             hmin = h;
         }
@@ -571,243 +556,299 @@ pub fn grid2contours(
 
     // Bucket the cells by the levels they can cross, so that each level only visits its own cells
     // (in the same i, j order as a full scan would) instead of the whole grid.
-    let (width, height) = (avg_alt.width(), avg_alt.height());
-    let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); levels.len()];
-    for i in 0..width.saturating_sub(1) {
-        for j in 0..height.saturating_sub(1) {
-            let corners = [
-                avg_alt[(i, j)],
-                avg_alt[(i, j + 1)],
-                avg_alt[(i + 1, j)],
-                avg_alt[(i + 1, j + 1)],
-            ];
-            let lo = corners.iter().cloned().fold(f64::MAX, f64::min);
-            let hi = corners.iter().cloned().fold(f64::MIN, f64::max);
-            // a cell is skipped at a level when all corners are below or all above it
-            let first = levels.partition_point(|&l| l < lo);
-            let last = levels.partition_point(|&l| l <= hi);
-            for bucket in &mut buckets[first..last] {
-                bucket.push((i * height + j) as u32);
-            }
-        }
+    let height = heightmap.height();
+    let buckets = contour_buckets(heightmap, &levels, v);
+
+    let per_level: Vec<Vec<Vec<(f64, f64)>>> = levels
+        .par_iter()
+        .zip(buckets.par_iter())
+        .map(|(&level, cells)| trace_contour_level(heightmap, level, v, cells, height))
+        .collect();
+    let mut polylines = Vec::<Vec<(f64, f64)>>::new();
+    for lines in per_level {
+        polylines.extend(lines);
     }
 
-    let mut polylines = Vec::<Vec<(f64, f64)>>::new();
+    Ok(polylines)
+}
 
+/// As per https://github.com/karttapullautin/karttapullautin/discussions/154#discussioncomment-11393907
+/// If an elevation lands on a contour interval, contours can cross or touch. Two centimeters is
+/// enough to step off that value and too small to matter on the map.
+fn elevation_snap(ele: f64, interval: f64) -> f64 {
+    let temp = (ele / interval + 0.5).floor() * interval;
+    if (ele - temp).abs() < ELEVATION_SNAP_M {
+        if ele - temp < 0.0 {
+            temp - ELEVATION_SNAP_M
+        } else {
+            temp + ELEVATION_SNAP_M
+        }
+    } else {
+        ele
+    }
+}
+
+fn contour_buckets(grid: &Vec2D<f64>, levels: &[f64], interval: f64) -> Vec<Vec<u32>> {
+    let (width, height) = (grid.width(), grid.height());
+    let rows = width.saturating_sub(1);
+    if rows == 0 || height < 2 || levels.is_empty() {
+        return vec![Vec::new(); levels.len()];
+    }
+    let workers = rayon::current_num_threads().max(1).min(rows);
+    let rows_per_worker = rows.div_ceil(workers);
+    let partials: Vec<Vec<Vec<u32>>> = (0..workers)
+        .into_par_iter()
+        .map(|worker| {
+            let start = worker * rows_per_worker;
+            let end = (start + rows_per_worker).min(rows);
+            let mut local = vec![Vec::new(); levels.len()];
+            for i in start..end {
+                for j in 0..height - 1 {
+                    let corners = [
+                        elevation_snap(grid[(i, j)], interval),
+                        elevation_snap(grid[(i, j + 1)], interval),
+                        elevation_snap(grid[(i + 1, j)], interval),
+                        elevation_snap(grid[(i + 1, j + 1)], interval),
+                    ];
+                    let lo = corners.iter().copied().fold(f64::MAX, f64::min);
+                    let hi = corners.iter().copied().fold(f64::MIN, f64::max);
+                    // a cell is skipped at a level when all corners are below or all above it
+                    let first = levels.partition_point(|&level| level < lo);
+                    let last = levels.partition_point(|&level| level <= hi);
+                    let cell = (i * height + j) as u32;
+                    for bucket in &mut local[first..last] {
+                        bucket.push(cell);
+                    }
+                }
+            }
+            local
+        })
+        .collect();
+    let mut buckets = vec![Vec::new(); levels.len()];
+    for local in partials {
+        for (bucket, cells) in buckets.iter_mut().zip(local) {
+            bucket.extend(cells);
+        }
+    }
+    buckets
+}
+
+fn trace_contour_level(
+    heightmap: &Vec2D<f64>,
+    level: f64,
+    v: f64,
+    cells: &[u32],
+    height: usize,
+) -> Vec<Vec<(f64, f64)>> {
+    let mut polylines = Vec::<Vec<(f64, f64)>>::new();
     let mut obj = Vec::<(i64, i64, u8)>::new();
     let mut curves: HashMap<(i64, i64, u8), (i64, i64)> = HashMap::default();
-    for (level_index, &level) in levels.iter().enumerate() {
-        // Each level is independent, but retaining the previous level's capacity
-        // avoids rebuilding these work buffers for every contour interval.
-        obj.clear();
-        curves.clear();
 
-        // iterate over the "corners" of the grid that this level can cross
-        for &cell in &buckets[level_index] {
-            let (i, j) = (cell as usize / height, cell as usize % height);
+    // iterate over the "corners" of the grid that this level can cross
+    for &cell in cells {
+        let (i, j) = (cell as usize / height, cell as usize % height);
+        {
+            let mut a = elevation_snap(heightmap[(i, j)], v);
+            let mut b = elevation_snap(heightmap[(i, j + 1)], v);
+            let mut c = elevation_snap(heightmap[(i + 1, j)], v);
+            let mut d = elevation_snap(heightmap[(i + 1, j + 1)], v);
+
+            // if all corners are below or above the level, skip
+            if a < level && b < level && c < level && d < level
+                || a > level && b > level && c > level && d > level
             {
-                let mut a = avg_alt[(i, j)];
-                let mut b = avg_alt[(i, j + 1)];
-                let mut c = avg_alt[(i + 1, j)];
-                let mut d = avg_alt[(i + 1, j + 1)];
+                continue;
+            }
 
-                // if all corners are below or above the level, skip
-                if a < level && b < level && c < level && d < level
-                    || a > level && b > level && c > level && d > level
-                {
-                    continue;
+            let temp: f64 = (a / v + 0.5).floor() * v;
+            if (a - temp).abs() < CONTOUR_CORNER_SNAP_M {
+                if a - temp < 0.0 {
+                    a = temp - CONTOUR_CORNER_SNAP_M;
+                } else {
+                    a = temp + CONTOUR_CORNER_SNAP_M;
                 }
+            }
 
-                let temp: f64 = (a / v + 0.5).floor() * v;
-                if (a - temp).abs() < CONTOUR_CORNER_SNAP_M {
-                    if a - temp < 0.0 {
-                        a = temp - CONTOUR_CORNER_SNAP_M;
-                    } else {
-                        a = temp + CONTOUR_CORNER_SNAP_M;
-                    }
+            let temp: f64 = (b / v + 0.5).floor() * v;
+            if (b - temp).abs() < CONTOUR_CORNER_SNAP_M {
+                if b - temp < 0.0 {
+                    b = temp - CONTOUR_CORNER_SNAP_M;
+                } else {
+                    b = temp + CONTOUR_CORNER_SNAP_M;
                 }
+            }
 
-                let temp: f64 = (b / v + 0.5).floor() * v;
-                if (b - temp).abs() < CONTOUR_CORNER_SNAP_M {
-                    if b - temp < 0.0 {
-                        b = temp - CONTOUR_CORNER_SNAP_M;
-                    } else {
-                        b = temp + CONTOUR_CORNER_SNAP_M;
-                    }
+            let temp: f64 = (c / v + 0.5).floor() * v;
+            if (c - temp).abs() < CONTOUR_CORNER_SNAP_M {
+                if c - temp < 0.0 {
+                    c = temp - CONTOUR_CORNER_SNAP_M;
+                } else {
+                    c = temp + CONTOUR_CORNER_SNAP_M;
                 }
+            }
 
-                let temp: f64 = (c / v + 0.5).floor() * v;
-                if (c - temp).abs() < CONTOUR_CORNER_SNAP_M {
-                    if c - temp < 0.0 {
-                        c = temp - CONTOUR_CORNER_SNAP_M;
-                    } else {
-                        c = temp + CONTOUR_CORNER_SNAP_M;
-                    }
+            let temp: f64 = (d / v + 0.5).floor() * v;
+            if (d - temp).abs() < CONTOUR_CORNER_SNAP_M {
+                if d - temp < 0.0 {
+                    d = temp - CONTOUR_CORNER_SNAP_M;
+                } else {
+                    d = temp + CONTOUR_CORNER_SNAP_M;
                 }
+            }
 
-                let temp: f64 = (d / v + 0.5).floor() * v;
-                if (d - temp).abs() < CONTOUR_CORNER_SNAP_M {
-                    if d - temp < 0.0 {
-                        d = temp - CONTOUR_CORNER_SNAP_M;
-                    } else {
-                        d = temp + CONTOUR_CORNER_SNAP_M;
-                    }
-                }
-
-                if a < b {
-                    if level < b && level > a {
-                        let x1: f64 = i as f64;
-                        let y1: f64 = j as f64 + (level - a) / (b - a);
-                        if level > c {
-                            let x2: f64 = i as f64 + (b - level) / (b - c);
-                            let y2: f64 = j as f64 + (level - c) / (b - c);
-                            check_obj_in(&mut obj, &mut curves, x1, x2, y1, y2);
-                        } else if level < c {
-                            let x2: f64 = i as f64 + (level - a) / (c - a);
-                            let y2: f64 = j as f64;
-                            check_obj_in(&mut obj, &mut curves, x1, x2, y1, y2);
-                        }
-                    }
-                } else if b < a && level < a && level > b {
+            if a < b {
+                if level < b && level > a {
                     let x1: f64 = i as f64;
-                    let y1: f64 = j as f64 + (a - level) / (a - b);
-                    if level < c {
-                        let x2: f64 = i as f64 + (level - b) / (c - b);
-                        let y2: f64 = j as f64 + (c - level) / (c - b);
+                    let y1: f64 = j as f64 + (level - a) / (b - a);
+                    if level > c {
+                        let x2: f64 = i as f64 + (b - level) / (b - c);
+                        let y2: f64 = j as f64 + (level - c) / (b - c);
                         check_obj_in(&mut obj, &mut curves, x1, x2, y1, y2);
-                    } else if level > c {
-                        let x2: f64 = i as f64 + (a - level) / (a - c);
+                    } else if level < c {
+                        let x2: f64 = i as f64 + (level - a) / (c - a);
                         let y2: f64 = j as f64;
                         check_obj_in(&mut obj, &mut curves, x1, x2, y1, y2);
                     }
                 }
+            } else if b < a && level < a && level > b {
+                let x1: f64 = i as f64;
+                let y1: f64 = j as f64 + (a - level) / (a - b);
+                if level < c {
+                    let x2: f64 = i as f64 + (level - b) / (c - b);
+                    let y2: f64 = j as f64 + (c - level) / (c - b);
+                    check_obj_in(&mut obj, &mut curves, x1, x2, y1, y2);
+                } else if level > c {
+                    let x2: f64 = i as f64 + (a - level) / (a - c);
+                    let y2: f64 = j as f64;
+                    check_obj_in(&mut obj, &mut curves, x1, x2, y1, y2);
+                }
+            }
 
-                if a < c {
-                    if level < c && level > a {
-                        let x1: f64 = i as f64 + (level - a) / (c - a);
-                        let y1: f64 = j as f64;
-                        if level > b {
-                            let x2: f64 = i as f64 + (level - b) / (c - b);
-                            let y2: f64 = j as f64 + (c - level) / (c - b);
-                            check_obj_in(&mut obj, &mut curves, x1, x2, y1, y2);
-                        }
-                    }
-                } else if a > c && level < a && level > c {
-                    let x1: f64 = i as f64 + (a - level) / (a - c);
+            if a < c {
+                if level < c && level > a {
+                    let x1: f64 = i as f64 + (level - a) / (c - a);
                     let y1: f64 = j as f64;
+                    if level > b {
+                        let x2: f64 = i as f64 + (level - b) / (c - b);
+                        let y2: f64 = j as f64 + (c - level) / (c - b);
+                        check_obj_in(&mut obj, &mut curves, x1, x2, y1, y2);
+                    }
+                }
+            } else if a > c && level < a && level > c {
+                let x1: f64 = i as f64 + (a - level) / (a - c);
+                let y1: f64 = j as f64;
+                if level < b {
+                    let x2: f64 = i as f64 + (b - level) / (b - c);
+                    let y2: f64 = j as f64 + (level - c) / (b - c);
+                    check_obj_in(&mut obj, &mut curves, x1, x2, y1, y2);
+                }
+            }
+
+            if c < d {
+                if level < d && level > c {
+                    let x1: f64 = i as f64 + 1.0;
+                    let y1: f64 = j as f64 + (level - c) / (d - c);
                     if level < b {
+                        let x2: f64 = i as f64 + (b - level) / (b - c);
+                        let y2: f64 = j as f64 + (level - c) / (b - c);
+                        check_obj_in(&mut obj, &mut curves, x1, x2, y1, y2);
+                    } else if level > b {
+                        let x2: f64 = i as f64 + (level - b) / (d - b);
+                        let y2: f64 = j as f64 + 1.0;
+                        check_obj_in(&mut obj, &mut curves, x1, x2, y1, y2);
+                    }
+                }
+            } else if c > d && level < c && level > d {
+                let x1: f64 = i as f64 + 1.0;
+                let y1: f64 = j as f64 + (c - level) / (c - d);
+                if level > b {
+                    let x2: f64 = i as f64 + (level - b) / (c - b);
+                    let y2: f64 = j as f64 + (c - level) / (c - b);
+                    check_obj_in(&mut obj, &mut curves, x1, x2, y1, y2);
+                } else if level < b {
+                    let x2: f64 = i as f64 + (b - level) / (b - d);
+                    let y2: f64 = j as f64 + 1.0;
+                    check_obj_in(&mut obj, &mut curves, x1, x2, y1, y2);
+                }
+            }
+
+            if d < b {
+                if level < b && level > d {
+                    let x1: f64 = i as f64 + (b - level) / (b - d);
+                    let y1: f64 = j as f64 + 1.0;
+                    if level > c {
                         let x2: f64 = i as f64 + (b - level) / (b - c);
                         let y2: f64 = j as f64 + (level - c) / (b - c);
                         check_obj_in(&mut obj, &mut curves, x1, x2, y1, y2);
                     }
                 }
-
-                if c < d {
-                    if level < d && level > c {
-                        let x1: f64 = i as f64 + 1.0;
-                        let y1: f64 = j as f64 + (level - c) / (d - c);
-                        if level < b {
-                            let x2: f64 = i as f64 + (b - level) / (b - c);
-                            let y2: f64 = j as f64 + (level - c) / (b - c);
-                            check_obj_in(&mut obj, &mut curves, x1, x2, y1, y2);
-                        } else if level > b {
-                            let x2: f64 = i as f64 + (level - b) / (d - b);
-                            let y2: f64 = j as f64 + 1.0;
-                            check_obj_in(&mut obj, &mut curves, x1, x2, y1, y2);
-                        }
-                    }
-                } else if c > d && level < c && level > d {
-                    let x1: f64 = i as f64 + 1.0;
-                    let y1: f64 = j as f64 + (c - level) / (c - d);
-                    if level > b {
-                        let x2: f64 = i as f64 + (level - b) / (c - b);
-                        let y2: f64 = j as f64 + (c - level) / (c - b);
-                        check_obj_in(&mut obj, &mut curves, x1, x2, y1, y2);
-                    } else if level < b {
-                        let x2: f64 = i as f64 + (b - level) / (b - d);
-                        let y2: f64 = j as f64 + 1.0;
-                        check_obj_in(&mut obj, &mut curves, x1, x2, y1, y2);
-                    }
-                }
-
-                if d < b {
-                    if level < b && level > d {
-                        let x1: f64 = i as f64 + (b - level) / (b - d);
-                        let y1: f64 = j as f64 + 1.0;
-                        if level > c {
-                            let x2: f64 = i as f64 + (b - level) / (b - c);
-                            let y2: f64 = j as f64 + (level - c) / (b - c);
-                            check_obj_in(&mut obj, &mut curves, x1, x2, y1, y2);
-                        }
-                    }
-                } else if b < d && level < d && level > b {
-                    let x1: f64 = i as f64 + (level - b) / (d - b);
-                    let y1: f64 = j as f64 + 1.0;
-                    if level < c {
-                        let x2: f64 = i as f64 + (level - b) / (c - b);
-                        let y2: f64 = j as f64 + (c - level) / (c - b);
-                        check_obj_in(&mut obj, &mut curves, x1, x2, y1, y2);
-                    }
-                }
-            }
-        }
-
-        for k in obj.iter() {
-            if let Some((x, y)) = curves.remove(k) {
-                let mut polyline = Vec::<(f64, f64)>::new();
-                let (start_x, start_y, _) = *k;
-                polyline.push((start_x as f64 / 100.0, start_y as f64 / 100.0));
-
-                let mut res = (start_x, start_y);
-                polyline.push((x as f64 / 100.0, y as f64 / 100.0));
-
-                let mut head = (x, y);
-
-                if curves.get(&(head.0, head.1, 1)).is_some_and(|v| *v == res) {
-                    curves.remove(&(head.0, head.1, 1));
-                }
-                if curves.get(&(head.0, head.1, 2)).is_some_and(|v| *v == res) {
-                    curves.remove(&(head.0, head.1, 2));
-                }
-                loop {
-                    if curves.get(&(head.0, head.1, 1)).is_some_and(|v| *v != res) {
-                        res = head;
-
-                        let (x, y) = *curves.get(&(head.0, head.1, 1)).unwrap();
-                        polyline.push((x as f64 / 100.0, y as f64 / 100.0));
-                        curves.remove(&(head.0, head.1, 1));
-
-                        head = (x, y);
-                        if curves.get(&(head.0, head.1, 1)).is_some_and(|v| *v == res) {
-                            curves.remove(&(head.0, head.1, 1));
-                        }
-                        if curves.get(&(head.0, head.1, 2)).is_some_and(|v| *v == res) {
-                            curves.remove(&(head.0, head.1, 2));
-                        }
-                    } else if curves.get(&(head.0, head.1, 2)).is_some_and(|v| *v != res) {
-                        res = head;
-
-                        let (x, y) = *curves.get(&(head.0, head.1, 2)).unwrap();
-                        polyline.push((x as f64 / 100.0, y as f64 / 100.0));
-                        curves.remove(&(head.0, head.1, 2));
-
-                        head = (x, y);
-                        if curves.get(&(head.0, head.1, 1)).is_some_and(|v| *v == res) {
-                            curves.remove(&(head.0, head.1, 1));
-                        }
-                        if curves.get(&(head.0, head.1, 2)).is_some_and(|v| *v == res) {
-                            curves.remove(&(head.0, head.1, 2));
-                        }
-                    } else {
-                        polylines.push(polyline);
-                        break;
-                    }
+            } else if b < d && level < d && level > b {
+                let x1: f64 = i as f64 + (level - b) / (d - b);
+                let y1: f64 = j as f64 + 1.0;
+                if level < c {
+                    let x2: f64 = i as f64 + (level - b) / (c - b);
+                    let y2: f64 = j as f64 + (c - level) / (c - b);
+                    check_obj_in(&mut obj, &mut curves, x1, x2, y1, y2);
                 }
             }
         }
     }
 
-    Ok(polylines)
+    for k in obj.iter() {
+        if let Some((x, y)) = curves.remove(k) {
+            let mut polyline = Vec::<(f64, f64)>::new();
+            let (start_x, start_y, _) = *k;
+            polyline.push((start_x as f64 / 100.0, start_y as f64 / 100.0));
+
+            let mut res = (start_x, start_y);
+            polyline.push((x as f64 / 100.0, y as f64 / 100.0));
+
+            let mut head = (x, y);
+
+            if curves.get(&(head.0, head.1, 1)).is_some_and(|v| *v == res) {
+                curves.remove(&(head.0, head.1, 1));
+            }
+            if curves.get(&(head.0, head.1, 2)).is_some_and(|v| *v == res) {
+                curves.remove(&(head.0, head.1, 2));
+            }
+            loop {
+                if curves.get(&(head.0, head.1, 1)).is_some_and(|v| *v != res) {
+                    res = head;
+
+                    let (x, y) = *curves.get(&(head.0, head.1, 1)).unwrap();
+                    polyline.push((x as f64 / 100.0, y as f64 / 100.0));
+                    curves.remove(&(head.0, head.1, 1));
+
+                    head = (x, y);
+                    if curves.get(&(head.0, head.1, 1)).is_some_and(|v| *v == res) {
+                        curves.remove(&(head.0, head.1, 1));
+                    }
+                    if curves.get(&(head.0, head.1, 2)).is_some_and(|v| *v == res) {
+                        curves.remove(&(head.0, head.1, 2));
+                    }
+                } else if curves.get(&(head.0, head.1, 2)).is_some_and(|v| *v != res) {
+                    res = head;
+
+                    let (x, y) = *curves.get(&(head.0, head.1, 2)).unwrap();
+                    polyline.push((x as f64 / 100.0, y as f64 / 100.0));
+                    curves.remove(&(head.0, head.1, 2));
+
+                    head = (x, y);
+                    if curves.get(&(head.0, head.1, 1)).is_some_and(|v| *v == res) {
+                        curves.remove(&(head.0, head.1, 1));
+                    }
+                    if curves.get(&(head.0, head.1, 2)).is_some_and(|v| *v == res) {
+                        curves.remove(&(head.0, head.1, 2));
+                    }
+                } else {
+                    polylines.push(polyline);
+                    break;
+                }
+            }
+        }
+    }
+
+    polylines
 }
 
 fn check_obj_in(
@@ -1110,6 +1151,46 @@ mod tests {
                 assert_interpolation_matches_reference(grid);
             }
         }
+    }
+
+    #[test]
+    fn parallel_contour_levels_match_serial_order() {
+        let mut grid = Vec2D::new(6, 5, 0.0);
+        for x in 0..grid.width() {
+            for y in 0..grid.height() {
+                grid[(x, y)] = x as f64 * 0.7 + y as f64 * 0.4;
+            }
+        }
+        let interval = 0.5;
+        let parallel = contours::grid2contours(&grid, interval).unwrap();
+
+        let mut hmin = f64::MAX;
+        let mut hmax = f64::MIN;
+        for (_, _, elevation) in grid.iter() {
+            let elevation = super::elevation_snap(elevation, interval);
+            hmin = hmin.min(elevation);
+            hmax = hmax.max(elevation);
+        }
+        let mut levels = Vec::new();
+        let mut level = (hmin / interval).ceil() * interval;
+        while level < hmax {
+            levels.push(level);
+            level += interval;
+        }
+        let buckets = super::contour_buckets(&grid, &levels, interval);
+        let mut serial = Vec::new();
+        for (&level, cells) in levels.iter().zip(&buckets) {
+            serial.extend(super::trace_contour_level(
+                &grid,
+                level,
+                interval,
+                cells,
+                grid.height(),
+            ));
+        }
+        assert!(serial.len() > 1);
+        assert_eq!(parallel, serial);
+        assert_eq!(parallel, contours::grid2contours(&grid, interval).unwrap());
     }
 
     #[test]
