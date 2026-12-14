@@ -17,6 +17,7 @@ pub mod vegetation;
 
 use features::Features;
 use log::info;
+use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 use tiler::{LayerCounts, TileBuilder};
 
@@ -175,6 +176,40 @@ fn sheet_folders(runs: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(sheets)
 }
 
+/// Sheet layers are independent. Results are concatenated in sheet order so tile bytes do not depend on the thread count.
+fn read_sheet_features(
+    sheets: &[PathBuf],
+    projection: &project::Projection,
+    threads: usize,
+) -> anyhow::Result<Features> {
+    if sheets.len() <= 1 || threads == 1 {
+        let mut features = Features::default();
+        for sheet in sheets {
+            features.add_sheet(&raster::temp_of(sheet), projection)?;
+        }
+        return Ok(features);
+    }
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .map_err(|error| anyhow::anyhow!("sheet thread pool: {error}"))?;
+    let parts: Vec<Features> = pool.install(|| {
+        sheets
+            .par_iter()
+            .map(|sheet| {
+                let mut features = Features::default();
+                features.add_sheet(&raster::temp_of(sheet), projection)?;
+                Ok(features)
+            })
+            .collect::<anyhow::Result<_>>()
+    })?;
+    let mut features = Features::default();
+    for part in parts {
+        features.append(part);
+    }
+    Ok(features)
+}
+
 fn no_runs_message(runs: &Path) -> String {
     format!(
         "no pullautin runs in {}.\n\
@@ -218,12 +253,11 @@ pub fn build(runs: &Path, out_dir: &Path, options: &BuildOptions) -> anyhow::Res
     let sheets = sheet_folders(runs)?;
     anyhow::ensure!(!sheets.is_empty(), "{}", no_runs_message(runs));
 
-    let mut features = Features::default();
-    for sheet in &sheets {
-        if !options.vegetation_only {
-            features.add_sheet(&raster::temp_of(sheet), &projection)?;
-        }
-    }
+    let mut features = if options.vegetation_only {
+        Features::default()
+    } else {
+        read_sheet_features(&sheets, &projection, options.threads)?
+    };
     info!(
         "read {} sheets: {} contours, {} formlines, {} cliffs, {} knolls ({:.1?})",
         sheets.len(),

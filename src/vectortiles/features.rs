@@ -349,6 +349,15 @@ impl Features {
         }
     }
 
+    /// Appends layers that were read separately, preserving the order of `other`.
+    pub fn append(&mut self, other: Features) {
+        self.contour.extend(other.contour);
+        self.formline.extend(other.formline);
+        self.cliff.extend(other.cliff);
+        self.knoll.extend(other.knoll);
+        self.vegetation.extend(other.vegetation);
+    }
+
     /// Adds the layers of one sheet: `temp` is the `temp` folder of its pullautin run.
     pub fn add_sheet(&mut self, temp: &Path, projection: &Projection) -> anyhow::Result<()> {
         let project = |line: &LineString<f64>| -> LineString<f64> {
