@@ -47,7 +47,14 @@ impl MemoryFileSystem {
             self.create_dir_all(parent)?;
         }
         let mut reader = std::fs::File::open(from_disk)?;
-        let mut writer = self.create(to_internal)?;
+        let mut writer = self.create_writer(to_internal)?;
+        if let Ok(metadata) = reader.metadata()
+            && let Ok(len) = usize::try_from(metadata.len())
+        {
+            // One allocation for the whole file. Growing the buffer by doubling would copy the
+            // bytes already read and briefly hold both the old and the new allocation.
+            writer.reserve_exact(len)?;
+        }
         io::copy(&mut reader, &mut writer)?;
         Ok(())
     }
@@ -88,6 +95,34 @@ impl MemoryFileSystem {
     fn is_dir(&self, path: &Path) -> bool {
         let root = self.root.read().expect("root lock poisoned");
         root.get_directory(path).is_ok()
+    }
+
+    /// Same as [`FileSystem::create`], but the concrete writer can reserve its buffer.
+    fn create_writer(&self, path: &Path) -> io::Result<WritableFile> {
+        let mut root = self.root.write().expect("root lock poisoned");
+
+        let parent = file_parent(path)?;
+        let dir = root.get_directory_mut(parent)?;
+        let name = file_name(path)?;
+
+        if dir.subdirs.contains_key(&name) {
+            return Err(io::Error::new(
+                io::ErrorKind::IsADirectory,
+                "path is a directory",
+            ));
+        }
+
+        // Publish an empty file immediately, matching File::create's truncate. Readers that
+        // already cloned the previous bytes keep that snapshot. The writer publishes its buffer
+        // into this new Arc when it is dropped, so a second create() cannot be clobbered by an
+        // older writer finishing later.
+        let data_link = Arc::new(RwLock::new(FileData::new()));
+        let writer = WritableFile {
+            data: io::Cursor::new(Vec::new()),
+            data_link: data_link.clone(),
+        };
+        dir.files.insert(name, FileEntry { data: data_link });
+        Ok(writer)
     }
 }
 
@@ -218,6 +253,16 @@ struct WritableFile {
     data_link: Arc<RwLock<FileData>>,
 }
 
+impl WritableFile {
+    /// Reserve space for `additional` more bytes so later writes do not reallocate.
+    fn reserve_exact(&mut self, additional: usize) -> io::Result<()> {
+        self.data
+            .get_mut()
+            .try_reserve_exact(additional)
+            .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))
+    }
+}
+
 impl Write for WritableFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.data.write(buf)
@@ -235,11 +280,15 @@ impl Seek for WritableFile {
 }
 
 impl Drop for WritableFile {
-    // swap the data into the file entry on drop
+    // Publish the finished buffer. Shrink it first, outside the lock: a buffer that grew by
+    // doubling can retain almost as much unused capacity as it has bytes, for as long as the
+    // file stays in the filesystem.
     fn drop(&mut self) {
         let data = core::mem::replace(&mut self.data, io::Cursor::new(Vec::new()));
+        let mut bytes = data.into_inner();
+        bytes.shrink_to_fit();
         let mut data_link = self.data_link.write().expect("file data lock poisoned");
-        *data_link = FileData(Arc::new(data.into_inner()));
+        *data_link = FileData(Arc::new(bytes));
     }
 }
 
@@ -347,35 +396,7 @@ impl FileSystem for MemoryFileSystem {
     }
 
     fn create(&self, path: impl AsRef<Path>) -> Result<impl Write + Seek, io::Error> {
-        let mut root = self.root.write().expect("root lock poisoned");
-        let path = path.as_ref();
-
-        let parent = file_parent(path)?;
-
-        // find the parent directory
-        let dir = root.get_directory_mut(parent)?;
-
-        // get file name
-        let name = file_name(path)?;
-
-        if dir.subdirs.contains_key(&name) {
-            return Err(io::Error::new(
-                io::ErrorKind::IsADirectory,
-                "path is a directory",
-            ));
-        }
-
-        // Publish an empty file immediately, matching File::create's truncate. Readers that
-        // already cloned the previous bytes keep that snapshot. The writer publishes its buffer
-        // into this new Arc when it is dropped, so a second create() cannot be clobbered by an
-        // older writer finishing later.
-        let data_link = Arc::new(RwLock::new(FileData::new()));
-        let writer = WritableFile {
-            data: io::Cursor::new(Vec::new()),
-            data_link: data_link.clone(),
-        };
-        dir.files.insert(name, FileEntry { data: data_link });
-        Ok(writer)
+        self.create_writer(path.as_ref())
     }
 
     fn read_to_string(&self, path: impl AsRef<Path>) -> Result<String, io::Error> {
