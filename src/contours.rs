@@ -194,10 +194,19 @@ pub(crate) fn xyz2heightmap_with_bounds(
             .ok_or_else(|| anyhow::anyhow!("heightmap dimensions overflow"))
     };
     let w = dimension(xmin, xmax)?;
-    let h = dimension(ymin, ymax)?;
+    let grid_height = dimension(ymin, ymax)?;
+    let cells = w
+        .checked_mul(grid_height)
+        .ok_or_else(|| anyhow::anyhow!("heightmap dimensions overflow"))?;
 
-    // a two-dimensional vector of (sum, count) pairs for computing averages
-    let mut list_alt = Vec2D::try_new(w, h, (0f64, 0usize))?;
+    // Sums become the height grid. Counts stay in a side array so the pair
+    // (f64, usize) is not kept alive through interpolation and gap filling.
+    let mut avg_alt = Vec2D::try_new(w, grid_height, 0.0)?;
+    let mut counts = Vec::<u32>::new();
+    counts
+        .try_reserve_exact(cells)
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    counts.resize(cells, 0);
 
     let accumulation_started = profile.then(web_time::Instant::now);
     let mut reader = XyzInternalReader::new(fs.open(&xyz_file_in)?)?;
@@ -223,16 +232,16 @@ pub(crate) fn xyz2heightmap_with_bounds(
             if r.classification == 2 || r.classification == config.water_class {
                 let x: f64 = r.x;
                 let y: f64 = r.y;
-                let h: f64 = r.z as f64;
+                let elevation: f64 = r.z as f64;
 
-                // +0.5 rounding can push a point on xmax/ymax to idx == w/h.
-                // Note: local h is elevation (f64) and shadows grid height — use list_alt dims.
-                let idx_x = heightmap_grid_index(x, xmin, scale, list_alt.width());
-                let idx_y = heightmap_grid_index(y, ymin, scale, list_alt.height());
-
-                let (sum, count) = &mut list_alt[(idx_x, idx_y)];
-                *sum += h;
-                *count += 1;
+                // +0.5 rounding can push a point on xmax/ymax to idx == width/height.
+                let idx_x = heightmap_grid_index(x, xmin, scale, avg_alt.width());
+                let idx_y = heightmap_grid_index(y, ymin, scale, avg_alt.height());
+                let cell = idx_x * grid_height + idx_y;
+                avg_alt[(idx_x, idx_y)] += elevation;
+                counts[cell] = counts[cell]
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("heightmap cell count overflow"))?;
             }
         }
     }
@@ -245,17 +254,17 @@ pub(crate) fn xyz2heightmap_with_bounds(
         );
     }
 
-    let mut avg_alt = Vec2D::try_new(w, h, f64::NAN)?;
-
-    for x in 0..list_alt.width() {
-        for y in 0..list_alt.height() {
-            let (sum, count) = &list_alt[(x, y)];
-
-            if *count > 0 {
-                avg_alt[(x, y)] = *sum / *count as f64;
+    for x in 0..w {
+        for y in 0..grid_height {
+            let count = counts[x * grid_height + y];
+            if count > 0 {
+                avg_alt[(x, y)] /= count as f64;
+            } else {
+                avg_alt[(x, y)] = f64::NAN;
             }
         }
     }
+    drop(counts);
 
     interpolate_altitude_gaps(&mut avg_alt);
 
@@ -293,8 +302,11 @@ fn interpolate_altitude_gaps(grid: &mut Vec2D<f64>) {
     }
 
     let mut left = vec![None; height];
+    // Reused for every column. Reset first: a gap inherits the next known row,
+    // and a stale index from the previous column would point at the wrong one.
+    let mut next_y = vec![height; height];
     for x in 0..width {
-        let mut next_y = vec![height; height];
+        next_y.fill(height);
         for y in (0..height).rev() {
             if !grid[(x, y)].is_nan() {
                 next_y[y] = y;
@@ -366,49 +378,66 @@ fn fill_nan_values(grid: &mut Vec2D<f64>) {
         (1, 1, 0.7071067811865475),
     ];
 
-    let mut remaining = grid.iter().filter(|(_, _, value)| value.is_nan()).count();
-    let mut previous = grid.clone();
-    while remaining > 0 {
-        previous.clone_from(grid);
-        let mut filled = 0;
+    // Cells still missing after the linear pass. Writes are applied after each
+    // full pass, so a cell never observes a neighbor filled in the same pass.
+    let mut pending = Vec::new();
+    for x in 0..grid.width() {
+        for y in 0..grid.height() {
+            if grid[(x, y)].is_nan() {
+                pending.push((x, y));
+            }
+        }
+    }
 
-        for x in 0..grid.width() {
-            for y in 0..grid.height() {
-                if !previous[(x, y)].is_nan() {
+    let mut filled = Vec::new();
+    while !pending.is_empty() {
+        filled.clear();
+        for &(x, y) in &pending {
+            let mut weighted_sum = 0.0;
+            let mut total_weight = 0.0;
+            for &(dx, dy, weight) in &NEIGHBOR_OFFSETS {
+                let neighbor_x = x as isize + dx;
+                let neighbor_y = y as isize + dy;
+                if neighbor_x < 0
+                    || neighbor_y < 0
+                    || neighbor_x >= grid.width() as isize
+                    || neighbor_y >= grid.height() as isize
+                {
                     continue;
                 }
 
-                let mut weighted_sum = 0.0;
-                let mut total_weight = 0.0;
-                for &(dx, dy, weight) in &NEIGHBOR_OFFSETS {
-                    let neighbor_x = x as isize + dx;
-                    let neighbor_y = y as isize + dy;
-                    if neighbor_x < 0
-                        || neighbor_y < 0
-                        || neighbor_x >= previous.width() as isize
-                        || neighbor_y >= previous.height() as isize
-                    {
-                        continue;
-                    }
-
-                    let value = previous[(neighbor_x as usize, neighbor_y as usize)];
-                    if !value.is_nan() {
-                        weighted_sum += value * weight;
-                        total_weight += weight;
-                    }
+                let value = grid[(neighbor_x as usize, neighbor_y as usize)];
+                if !value.is_nan() {
+                    weighted_sum += value * weight;
+                    total_weight += weight;
                 }
+            }
 
-                if total_weight > 0.0 {
-                    grid[(x, y)] = weighted_sum / total_weight;
-                    filled += 1;
-                }
+            if total_weight > 0.0 {
+                filled.push((x, y, weighted_sum / total_weight));
             }
         }
 
-        if filled == 0 {
+        if filled.is_empty() {
             break;
         }
-        remaining -= filled;
+
+        let mut filled_index = 0;
+        let mut kept = 0;
+        for read in 0..pending.len() {
+            if filled_index < filled.len()
+                && pending[read].0 == filled[filled_index].0
+                && pending[read].1 == filled[filled_index].1
+            {
+                let (x, y, value) = filled[filled_index];
+                grid[(x, y)] = value;
+                filled_index += 1;
+            } else {
+                pending[kept] = pending[read];
+                kept += 1;
+            }
+        }
+        pending.truncate(kept);
     }
 }
 
@@ -973,6 +1002,83 @@ mod tests {
         assert_eq!(raw, n);
         assert_eq!(super::heightmap_grid_index(v_edge, vmin, scale, n), n - 1);
         assert_eq!(super::heightmap_grid_index(vmin, vmin, scale, n), 0);
+    }
+
+    fn reference_fill_nan_values(grid: &mut Vec2D<f64>) {
+        const NEIGHBOR_OFFSETS: [(isize, isize, f64); 8] = [
+            (-1, -1, 0.7071067811865475),
+            (-1, 0, 1.0),
+            (-1, 1, 0.7071067811865475),
+            (0, -1, 1.0),
+            (0, 1, 1.0),
+            (1, -1, 0.7071067811865475),
+            (1, 0, 1.0),
+            (1, 1, 0.7071067811865475),
+        ];
+        let mut remaining = grid.iter().filter(|(_, _, value)| value.is_nan()).count();
+        let mut previous = grid.clone();
+        while remaining > 0 {
+            previous.clone_from(grid);
+            let mut filled = 0;
+            for x in 0..grid.width() {
+                for y in 0..grid.height() {
+                    if !previous[(x, y)].is_nan() {
+                        continue;
+                    }
+                    let mut weighted_sum = 0.0;
+                    let mut total_weight = 0.0;
+                    for &(dx, dy, weight) in &NEIGHBOR_OFFSETS {
+                        let neighbor_x = x as isize + dx;
+                        let neighbor_y = y as isize + dy;
+                        if neighbor_x < 0
+                            || neighbor_y < 0
+                            || neighbor_x >= previous.width() as isize
+                            || neighbor_y >= previous.height() as isize
+                        {
+                            continue;
+                        }
+                        let value = previous[(neighbor_x as usize, neighbor_y as usize)];
+                        if !value.is_nan() {
+                            weighted_sum += value * weight;
+                            total_weight += weight;
+                        }
+                    }
+                    if total_weight > 0.0 {
+                        grid[(x, y)] = weighted_sum / total_weight;
+                        filled += 1;
+                    }
+                }
+            }
+            if filled == 0 {
+                break;
+            }
+            remaining -= filled;
+        }
+    }
+
+    #[test]
+    fn gap_fill_matches_the_synchronous_copy() {
+        let mut seed = Vec2D::new(9, 6, f64::NAN);
+        seed[(1, 1)] = 10.0;
+        seed[(7, 4)] = 22.5;
+        seed[(4, 0)] = 3.0;
+        let mut actual = seed.clone();
+        let mut expected = seed;
+        super::fill_nan_values(&mut actual);
+        reference_fill_nan_values(&mut expected);
+        for x in 0..actual.width() {
+            for y in 0..actual.height() {
+                assert_eq!(
+                    actual[(x, y)].to_bits(),
+                    expected[(x, y)].to_bits(),
+                    "cell ({x}, {y})"
+                );
+            }
+        }
+
+        let mut untouched = Vec2D::new(4, 4, 1.5);
+        super::fill_nan_values(&mut untouched);
+        assert!(untouched.iter().all(|(_, _, value)| value == 1.5));
     }
 
     #[test]
