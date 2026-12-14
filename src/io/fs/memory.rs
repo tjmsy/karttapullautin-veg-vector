@@ -303,8 +303,8 @@ impl FileSystem for MemoryFileSystem {
             None => return Err(io::Error::new(io::ErrorKind::NotFound, "file not found")),
         };
 
-        // create a reader by cloning the Arc
-        let data = file.data.read().unwrap().clone();
+        // Snapshot the bytes. Readers keep this Arc after a later create() replaces the file.
+        let data = file.data.read().expect("file data lock poisoned").clone();
         Ok(io::Cursor::new(data))
     }
 
@@ -327,15 +327,16 @@ impl FileSystem for MemoryFileSystem {
             ));
         }
 
-        // open or create new file
-        let file = dir.files.entry(name).or_insert(FileEntry::new());
-
-        // now we replace the arc with a new one which we will write to. This way existing readers
-        // will continue to read the old data, while we start filling up some new data)
+        // Publish an empty file immediately, matching File::create's truncate. Readers that
+        // already cloned the previous bytes keep that snapshot. The writer publishes its buffer
+        // into this new Arc when it is dropped, so a second create() cannot be clobbered by an
+        // older writer finishing later.
+        let data_link = Arc::new(RwLock::new(FileData::new()));
         let writer = WritableFile {
             data: io::Cursor::new(Vec::new()),
-            data_link: file.data.clone(), // linked to the place where the data is stored
+            data_link: data_link.clone(),
         };
+        dir.files.insert(name, FileEntry { data: data_link });
         Ok(writer)
     }
 
@@ -824,6 +825,22 @@ mod test {
 
         let read = fs.read_to_string(path2).unwrap();
         assert_eq!(read, content);
+    }
+
+    #[test]
+    fn create_truncates_before_the_writer_is_dropped() {
+        let fs = MemoryFileSystem::new();
+        fs.create("file.txt").unwrap().write_all(b"old").unwrap();
+
+        let mut reader = fs.open("file.txt").unwrap();
+        let writer = fs.create("file.txt").unwrap();
+        assert_eq!(fs.read_to_string("file.txt").unwrap(), "");
+
+        let mut previous = String::new();
+        reader.read_to_string(&mut previous).unwrap();
+        assert_eq!(previous, "old");
+        drop(writer);
+        assert_eq!(fs.read_to_string("file.txt").unwrap(), "");
     }
 
     #[test]
