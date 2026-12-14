@@ -42,6 +42,10 @@ impl ComponentIndex {
         i
     }
 
+    pub(super) fn run_count(&self) -> usize {
+        self.runs.len()
+    }
+
     /// Rows may arrive in separate strips, provided their global order is kept.
     pub fn push_row(&mut self, row: &[bool]) {
         assert_eq!(row.len(), self.width);

@@ -652,8 +652,7 @@ impl<'a> BlockStripReader<'a> {
                 }
             }
         }
-        let (band, _, _) = block_mode(&strip, layout.width, raster_rows, block);
-        output.copy_from_slice(&band);
+        block_mode_into(&strip, layout.width, block, output);
         if let Some(cache) = &mut self.cache {
             cache.write(top, output)?;
         }
@@ -676,6 +675,17 @@ pub fn block_mode(
 ) -> (Vec<u8>, usize, usize) {
     let (wc, hc) = (width / block, height / block);
     let mut out = vec![0u8; wc * hc];
+    if wc > 0 && hc > 0 {
+        block_mode_into(classes, width, block, &mut out);
+    }
+    (out, wc, hc)
+}
+
+/// Vote blocks directly into `out`. `out.len()` is `(width / block) * row_count`.
+fn block_mode_into(classes: &[u8], width: usize, block: usize, out: &mut [u8]) {
+    let wc = width / block;
+    assert!(wc > 0 && out.len() % wc == 0);
+    let hc = out.len() / wc;
     let mut counts = [0usize; 256];
     let mut present = [0u8; 256];
     for by in 0..hc {
@@ -703,7 +713,6 @@ pub fn block_mode(
             out[by * wc + bx] = best;
         }
     }
-    (out, wc, hc)
 }
 
 /// Binary dilation or erosion with a k x k square (k odd); the outside of the array counts as false.
@@ -850,33 +859,69 @@ pub fn label(mask: &[bool], w: usize, h: usize) -> Vec<Component> {
     label_cells(w, h, |i| mask[i])
 }
 
-pub(super) fn label_cells(w: usize, h: usize, contains: impl Fn(usize) -> bool) -> Vec<Component> {
-    if w == 0 {
-        return Vec::new();
-    }
-    // Keep the run index within the former one-byte-per-cell scratch budget,
-    // allowing for Vec capacity growth. Fragmented masks use flood fill when
-    // their positions fit in its u32 stack.
-    if w * h <= u32::MAX as usize {
-        let budget = w * h / (2 * super::components::INDEX_BYTES_PER_RUN);
-        let mut runs = 0;
-        for y in 0..h {
-            let mut previous = false;
-            for x in 0..w {
-                let on = contains(y * w + x);
-                runs += usize::from(on && !previous);
-                if runs > budget {
-                    return label_flood_fill_with(w, h, contains);
+/// Components as a run index, or as masks when a fragmented grid would make the index larger than the old one-byte scratch buffer.
+pub(super) enum ComponentSet {
+    Runs(super::components::ComponentIndex),
+    Ready(Vec<Component>),
+}
+
+impl ComponentSet {
+    /// `keep` sees the cell count. Run indexes allocate a mask only for kept components.
+    pub(super) fn for_each<E>(
+        self,
+        keep: impl Fn(usize) -> bool,
+        mut emit: impl FnMut(Component) -> Result<(), E>,
+    ) -> Result<(), E> {
+        match self {
+            Self::Runs(index) => {
+                for component in index.into_components(&keep) {
+                    emit(component)?;
                 }
-                previous = on;
+            }
+            Self::Ready(components) => {
+                for component in components {
+                    if keep(component.cells) {
+                        emit(component)?;
+                    }
+                }
             }
         }
+        Ok(())
     }
+}
+
+pub(super) fn component_set(w: usize, h: usize, contains: impl Fn(usize) -> bool) -> ComponentSet {
+    if w == 0 || h == 0 {
+        return ComponentSet::Runs(super::components::ComponentIndex::new(w));
+    }
+    let cells = w.checked_mul(h);
+    // Positions in the flood fill are u32. A grid past that limit, or one whose
+    // size overflows, stays a run index with no scratch-budget check.
+    let budget = cells
+        .filter(|cells| *cells <= u32::MAX as usize)
+        .map(|cells| cells / (2 * super::components::INDEX_BYTES_PER_RUN));
     let mut index = super::components::ComponentIndex::new(w);
     for y in 0..h {
         index.push_row_with(|x| contains(y * w + x));
+        if budget.is_some_and(|budget| index.run_count() > budget) {
+            return ComponentSet::Ready(label_flood_fill_with(w, h, contains));
+        }
     }
-    index.finish()
+    ComponentSet::Runs(index)
+}
+
+pub(super) fn label_cells(w: usize, h: usize, contains: impl Fn(usize) -> bool) -> Vec<Component> {
+    let mut out = Vec::new();
+    component_set(w, h, contains)
+        .for_each(
+            |_| true,
+            |component| {
+                out.push(component);
+                Ok::<(), std::convert::Infallible>(())
+            },
+        )
+        .unwrap();
+    out
 }
 
 /// Label rows supplied in global north-to-south order, including across strip
