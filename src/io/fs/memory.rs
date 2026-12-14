@@ -72,6 +72,11 @@ impl MemoryFileSystem {
         let from_internal = from_internal.as_ref();
         let to_external = to_external.as_ref();
         if !self.is_dir(from_internal) {
+            if let Some(parent) = to_external.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
             return self.save_file(from_internal, to_external);
         }
 
@@ -101,12 +106,9 @@ impl MemoryFileSystem {
 
     fn save_file(&self, from_internal: &Path, to_external: &Path) -> io::Result<()> {
         let bytes = self.read_bytes(from_internal)?;
-        if let Some(parent) = to_external.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
         // The bytes are already one contiguous buffer, so write them in one call.
+        // The caller creates the parent directory. Doing it again here would make every
+        // file in a tree take the filesystem lock for a directory that already exists.
         std::fs::write(to_external, bytes.as_ref())
     }
 
