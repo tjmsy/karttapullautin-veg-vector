@@ -549,8 +549,12 @@ impl FileSystem for MemoryFileSystem {
 
             log::debug!("Extracting file {}", name.display());
 
-            // at this point the file is a file and so we copy it into the FS
-            let mut output = self.create(target_name)?;
+            // Zip archives often omit directory entries. Create the parents, or `create`
+            // fails for a path such as `dir/file.txt`.
+            if let Some(parent) = target_name.parent() {
+                self.create_dir_all(parent)?;
+            }
+            let mut output = self.create(&target_name)?;
             std::io::copy(&mut file, &mut output)?;
         }
 
@@ -934,5 +938,32 @@ mod test {
             .write_all(b"xyz")
             .unwrap();
         assert_eq!(fs.read_to_string(r"maps\in\tile.txt").unwrap(), "xyz");
+    }
+
+    #[cfg(feature = "shapefile")]
+    #[test]
+    fn extract_zip_creates_missing_parent_directories() {
+        let mut cursor = io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            zip.start_file(
+                "nested/dir/file.txt",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.write_all(b"hello").unwrap();
+            zip.finish().unwrap();
+        }
+
+        let fs = MemoryFileSystem::new();
+        fs.create("archive.zip")
+            .unwrap()
+            .write_all(cursor.get_ref())
+            .unwrap();
+        fs.extract_zip("archive.zip", "out").unwrap();
+        assert_eq!(
+            fs.read_to_string("out/nested/dir/file.txt").unwrap(),
+            "hello"
+        );
     }
 }
