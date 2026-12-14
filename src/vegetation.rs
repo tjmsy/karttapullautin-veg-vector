@@ -6,7 +6,7 @@ use log::info;
 use rustc_hash::FxHashMap;
 use std::error::Error;
 use std::f32::consts::SQRT_2;
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::path::Path;
 
 use crate::config::{Config, Zone};
@@ -46,18 +46,9 @@ pub(crate) fn watercells_from(
 }
 
 fn vegetation_corner(fs: &impl FileSystem, tmpfolder: &Path) -> Result<(f64, f64), Box<dyn Error>> {
-    let mut pgw = fs.open(tmpfolder.join("vegetation.pgw"))?.lines();
-    let x0: f64 = pgw
-        .nth(4)
-        .ok_or("vegetation.pgw has no x origin")??
-        .trim()
-        .parse()?;
-    let y0: f64 = pgw
-        .next()
-        .ok_or("vegetation.pgw has no y origin")??
-        .trim()
-        .parse()?;
-    Ok((x0, y0))
+    let text = fs.read_to_string(tmpfolder.join("vegetation.pgw"))?;
+    let origin = crate::io::world::one_metre_origin(crate::io::world::parse_world_file(&text)?)?;
+    Ok(origin)
 }
 
 /// 3 m cells across the vegetation image. A missing image still counts, into the overflow map.
@@ -102,9 +93,7 @@ fn write_vegetation_pgw(
     xmin: f64,
     ymax: f64,
 ) -> std::io::Result<()> {
-    let mut writer = fs.create(tmpfolder.join("vegetation.pgw"))?;
-    write!(writer, "1.0\r\n0.0\r\n0.0\r\n-1.0\r\n{xmin}\r\n{ymax}\r\n")?;
-    Ok(())
+    crate::io::world::write_metre_world_file(fs, tmpfolder.join("vegetation.pgw"), xmin, ymax)
 }
 
 /// Files a vegetation-only vector run keeps in each saved temp folder.
@@ -910,6 +899,7 @@ mod tests {
     use super::*;
     use crate::io::fs::memory::MemoryFileSystem;
     use crate::io::xyz::{XyzInternalWriter, XyzRecord};
+    use std::io::BufRead;
     use std::sync::OnceLock;
 
     #[test]

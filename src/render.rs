@@ -30,6 +30,7 @@ type Canvas = ImageBuffer<Rgba<u8>, Vec<u8>>;
 
 /// Geometry of the map canvas, shared by every layer of one tile.
 struct Frame {
+    world: [f64; 6],
     x0: f64,
     y0: f64,
     w: u32,
@@ -229,7 +230,8 @@ fn base_canvas(
 
     // Draw vegetation ----------
     let tfw_in = tmpfolder.join("vegetation.pgw");
-    let [_, _, _, _, x0, y0] = crate::process::read_world_file(fs, &tfw_in)?;
+    let world = crate::process::read_world_file(fs, &tfw_in)?;
+    let [_, _, _, _, x0, y0] = world;
 
     let vegetation = decode_png(fs, &tmpfolder.join("vegetation.png"))?.into_rgba8();
     let w = vegetation.width();
@@ -285,6 +287,7 @@ fn base_canvas(
     }
 
     let frame = Frame {
+        world,
         x0,
         y0,
         w,
@@ -330,10 +333,8 @@ fn render_one(
         image::ImageFormat::Png,
     )?;
 
-    let file_in = tmpfolder.join("vegetation.pgw");
-    let world_file = crate::process::read_world_file(fs, &file_in)?;
     let mut pgw_file_out = fs.create(format!("{filename}.pgw"))?;
-    for (index, value) in world_file.into_iter().enumerate() {
+    for (index, value) in frame.world.into_iter().enumerate() {
         let value = if index == 0 || index == 3 {
             value / PX_PER_M * config.scalefactor
         } else {
@@ -361,6 +362,7 @@ fn draw_overlays(
         h,
         new_width,
         new_height,
+        ..
     } = frame;
 
     // dotknolls----------

@@ -33,15 +33,8 @@ struct MergeImage {
 }
 
 fn read_world_file(fs: &impl FileSystem, path: &Path) -> Result<(f64, f64, f64), Box<dyn Error>> {
-    let data = fs.read_to_string(path)?;
-    let values: Vec<f64> = data
-        .split_whitespace()
-        .map(str::parse)
-        .collect::<Result<_, _>>()?;
     let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
-    if values.len() != 6 || !values.iter().all(|v| v.is_finite()) {
-        return Err(invalid("world file must contain six finite values").into());
-    }
+    let values = crate::io::world::parse_world_file(&fs.read_to_string(path)?).map_err(invalid)?;
     if values[0] <= 0.0 || values[3] != -values[0] || values[1] != 0.0 || values[2] != 0.0 {
         return Err(invalid("rotated or non-north-up images cannot be merged").into());
     }

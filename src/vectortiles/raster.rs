@@ -62,27 +62,11 @@ fn compose_classes(dst: &mut [u8], src: &[u8], may_overlap: bool) {
 /// The world file of vegetation.pgw: 1 m pixels, north up; returns the map coordinates of the top-left corner
 fn read_pgw(path: &Path) -> anyhow::Result<(i64, i64)> {
     let text = std::fs::read_to_string(path)?;
-    let v: Vec<f64> = text
-        .split_whitespace()
-        .map(|s| s.parse())
-        .collect::<Result<_, _>>()?;
-    anyhow::ensure!(v.len() >= 6, "{} has fewer than 6 lines", path.display());
-    anyhow::ensure!(
-        v[..6].iter().all(|value| value.is_finite()),
-        "{}: world file values must be finite",
-        path.display()
-    );
-    anyhow::ensure!(
-        v[0] == 1.0 && v[3] == -1.0,
-        "{}: pixels must be 1 m, north up",
-        path.display()
-    );
-    anyhow::ensure!(
-        v[1] == 0.0 && v[2] == 0.0,
-        "{}: rotated pixels are not supported",
-        path.display()
-    );
-    Ok((v[4].round() as i64, v[5].round() as i64))
+    let values = crate::io::world::parse_world_file(&text)
+        .map_err(|message| anyhow::anyhow!("{}: {message}", path.display()))?;
+    let (x, y) = crate::io::world::one_metre_origin(values)
+        .map_err(|message| anyhow::anyhow!("{}: {message}", path.display()))?;
+    Ok((x.round() as i64, y.round() as i64))
 }
 
 /// Where the files of a pullautin run are (`vegetation.png`, the `.dxf.bin` layers ...): the `temp` folder of the run folder, or the folder itself when it

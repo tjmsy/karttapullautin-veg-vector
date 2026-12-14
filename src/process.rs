@@ -635,18 +635,12 @@ fn parse_xyz_line(line: &str, line_number: usize) -> std::io::Result<Option<XyzR
 
 pub(crate) fn read_world_file(fs: &impl FileSystem, path: &Path) -> anyhow::Result<[f64; 6]> {
     let text = fs.read_to_string(path)?;
-    let values: Vec<f64> = text
-        .split_whitespace()
-        .map(str::parse)
-        .collect::<Result<_, _>>()?;
-    anyhow::ensure!(
-        values.len() == 6 && values.iter().all(|value| value.is_finite()),
-        "{} must contain six finite world-file values",
-        path.display()
-    );
-    Ok([
-        values[0], values[1], values[2], values[3], values[4], values[5],
-    ])
+    crate::io::world::parse_world_file(&text).map_err(|_| {
+        anyhow::anyhow!(
+            "{} must contain six finite world-file values",
+            path.display()
+        )
+    })
 }
 
 fn crop_canvas_dimension(extent: f64, scalefactor: f64) -> anyhow::Result<u32> {
@@ -1437,13 +1431,12 @@ pub fn batch_process<T: Into<PreparedTile>>(
                             (-dx as i64, -dy as i64),
                             WHITE_RGB,
                         )?;
-                        // Keep the literal 1.0. Formatting the f64 would print `1`.
                         let vege_world = format!("{batchoutfolder}/{laz}_vege.pgw");
-                        write!(
-                            fs.create(&vege_world)?,
-                            "1.0\r\n0.0\r\n0.0\r\n-1.0\r\n{}\r\n{}\r\n",
+                        crate::io::world::write_metre_world_file(
+                            fs,
+                            &vege_world,
                             minx + GRID_PIXEL_SIZE_M / 2.0,
-                            maxy - GRID_PIXEL_SIZE_M / 2.0
+                            maxy - GRID_PIXEL_SIZE_M / 2.0,
                         )?;
 
                         if vege_bitmode {
