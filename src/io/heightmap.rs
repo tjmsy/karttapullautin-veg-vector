@@ -2,6 +2,23 @@ use crate::vec2d::Vec2D;
 
 use super::{bytes::FromToBytes, fs::FileSystem};
 
+/// Nudge an elevation off an exact contour interval.
+///
+/// A grid point that lands on a contour can make neighboring contours cross or touch.
+/// `tolerance` is how far, in metres, the value moves off that interval.
+pub(crate) fn snap_off_contour(elevation: f64, interval: f64, tolerance: f64) -> f64 {
+    let level = (elevation / interval + 0.5).floor() * interval;
+    if (elevation - level).abs() < tolerance {
+        if elevation - level < 0.0 {
+            level - tolerance
+        } else {
+            level + tolerance
+        }
+    } else {
+        elevation
+    }
+}
+
 /// Origin, scale and size of a heightmap, without its elevation grid.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HeightMapLayout {
@@ -110,6 +127,22 @@ impl FromToBytes for HeightMap {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn snap_moves_an_exact_contour_and_leaves_other_elevations() {
+        assert_eq!(
+            super::snap_off_contour(2.0, 1.0, 0.02).to_bits(),
+            (2.0_f64 + 0.02).to_bits()
+        );
+        assert_eq!(
+            super::snap_off_contour(1.99, 1.0, 0.02).to_bits(),
+            (2.0_f64 - 0.02).to_bits()
+        );
+        assert_eq!(
+            super::snap_off_contour(2.5, 1.0, 0.02).to_bits(),
+            2.5f64.to_bits()
+        );
+    }
 
     #[test]
     fn test_bytes() {

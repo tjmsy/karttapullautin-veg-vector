@@ -8,7 +8,7 @@ use crate::config::Config;
 use crate::constants::{CONTOUR_CORNER_SNAP_M, ELEVATION_SNAP_M};
 use crate::geometry::{BinaryDxf, Bounds, Classification, Point2, Polylines};
 use crate::io::fs::FileSystem;
-use crate::io::heightmap::HeightMap;
+use crate::io::heightmap::{HeightMap, snap_off_contour};
 use crate::io::xyz::{XyzInternalReader, XyzRecord};
 use crate::vec2d::Vec2D;
 
@@ -572,20 +572,12 @@ pub fn grid2contours(
     Ok(polylines)
 }
 
-/// As per https://github.com/karttapullautin/karttapullautin/discussions/154#discussioncomment-11393907
-/// If an elevation lands on a contour interval, contours can cross or touch. Two centimeters is
-/// enough to step off that value and too small to matter on the map.
 fn elevation_snap(ele: f64, interval: f64) -> f64 {
-    let temp = (ele / interval + 0.5).floor() * interval;
-    if (ele - temp).abs() < ELEVATION_SNAP_M {
-        if ele - temp < 0.0 {
-            temp - ELEVATION_SNAP_M
-        } else {
-            temp + ELEVATION_SNAP_M
-        }
-    } else {
-        ele
-    }
+    snap_off_contour(ele, interval, ELEVATION_SNAP_M)
+}
+
+fn corner_snap(ele: f64, interval: f64) -> f64 {
+    snap_off_contour(ele, interval, CONTOUR_CORNER_SNAP_M)
 }
 
 fn contour_buckets(grid: &Vec2D<f64>, levels: &[f64], interval: f64) -> Vec<Vec<u32>> {
@@ -660,41 +652,10 @@ fn trace_contour_level(
                 continue;
             }
 
-            let temp: f64 = (a / v + 0.5).floor() * v;
-            if (a - temp).abs() < CONTOUR_CORNER_SNAP_M {
-                if a - temp < 0.0 {
-                    a = temp - CONTOUR_CORNER_SNAP_M;
-                } else {
-                    a = temp + CONTOUR_CORNER_SNAP_M;
-                }
-            }
-
-            let temp: f64 = (b / v + 0.5).floor() * v;
-            if (b - temp).abs() < CONTOUR_CORNER_SNAP_M {
-                if b - temp < 0.0 {
-                    b = temp - CONTOUR_CORNER_SNAP_M;
-                } else {
-                    b = temp + CONTOUR_CORNER_SNAP_M;
-                }
-            }
-
-            let temp: f64 = (c / v + 0.5).floor() * v;
-            if (c - temp).abs() < CONTOUR_CORNER_SNAP_M {
-                if c - temp < 0.0 {
-                    c = temp - CONTOUR_CORNER_SNAP_M;
-                } else {
-                    c = temp + CONTOUR_CORNER_SNAP_M;
-                }
-            }
-
-            let temp: f64 = (d / v + 0.5).floor() * v;
-            if (d - temp).abs() < CONTOUR_CORNER_SNAP_M {
-                if d - temp < 0.0 {
-                    d = temp - CONTOUR_CORNER_SNAP_M;
-                } else {
-                    d = temp + CONTOUR_CORNER_SNAP_M;
-                }
-            }
+            a = corner_snap(a, v);
+            b = corner_snap(b, v);
+            c = corner_snap(c, v);
+            d = corner_snap(d, v);
 
             if a < b {
                 if level < b && level > a {

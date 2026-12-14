@@ -10,7 +10,7 @@ use crate::constants::{ELEVATION_SNAP_M, FIXED_POINT_SCALE};
 use crate::geometry::{BinaryDxf, Bounds, Classification, Geometry, Point2, Points, Polylines};
 use crate::io::bytes::FromToBytes;
 use crate::io::fs::FileSystem;
-use crate::io::heightmap::HeightMap;
+use crate::io::heightmap::{HeightMap, snap_off_contour};
 use crate::util::Timing;
 use crate::vec2d::Vec2D;
 
@@ -1209,21 +1209,8 @@ pub(crate) fn xyzknolls_with_heightmap(
         }
     }
 
-    // As per https://github.com/karttapullautin/karttapullautin/discussions/154#discussioncomment-11393907
-    // If elevation grid point elavion equals with contour interval steps you will get contour topology issues
-    // (crossing/touching contours). This was implemented to avoid that. 0.02 (two centimeters) is just a random
-    // small number to avoid that issue, insignificant enough to matter, but big buffer enough to hopefully make
-    // it not get back to "bad value" for it getting rounded somewhere. Sure, it could be some fraction of
-    // contour interval, but in real world 2 cm is insignificant enough.
-    for (_, _, h) in xyz2.grid.iter_mut() {
-        let tmp = (*h / interval + 0.5).floor() * interval;
-        if (tmp - *h).abs() < ELEVATION_SNAP_M {
-            if *h - tmp < 0.0 {
-                *h = tmp - ELEVATION_SNAP_M;
-            } else {
-                *h = tmp + ELEVATION_SNAP_M;
-            }
-        }
+    for (_, _, elevation) in xyz2.grid.iter_mut() {
+        *elevation = snap_off_contour(*elevation, interval, ELEVATION_SNAP_M);
     }
 
     // write the updated heightmap
