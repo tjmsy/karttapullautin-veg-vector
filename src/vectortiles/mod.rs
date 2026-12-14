@@ -276,35 +276,52 @@ pub fn build(runs: &Path, out_dir: &Path, options: &BuildOptions) -> anyhow::Res
     );
 
     let params = vegetation::Params::default();
-    features.vegetation = if let Some(rows) = options.raster_strip_rows {
-        info!("vegetation raster: {rows} coarse rows per strip");
-        if let Some(directory) = &options.raster_strip_cache {
-            let reader = raster::BlockStripReader::new(
-                &sheets,
-                options.grid_alignment,
-                params.block,
-                rows,
-                Some(directory),
-            )?;
-            vegetation::polygons_from_cached_strips(reader, &params, &projection, &pool)?
+    // Sheet years only need the world files. Resolve them while polygons are built.
+    let sheets_ref = &sheets;
+    let projection_ref = &projection;
+    let (vegetation, overview_years, detail_years) = std::thread::scope(|scope| {
+        let overview_years = options
+            .overview_zoom
+            .filter(|&z| z < options.zoom)
+            .map(|zoom| scope.spawn(move || scan_year_ranges(sheets_ref, projection_ref, zoom)));
+        let detail_years =
+            scope.spawn(move || scan_year_ranges(sheets_ref, projection_ref, options.zoom));
+        let vegetation = if let Some(rows) = options.raster_strip_rows {
+            info!("vegetation raster: {rows} coarse rows per strip");
+            if let Some(directory) = &options.raster_strip_cache {
+                let reader = raster::BlockStripReader::new(
+                    &sheets,
+                    options.grid_alignment,
+                    params.block,
+                    rows,
+                    Some(directory),
+                )?;
+                vegetation::polygons_from_cached_strips(reader, &params, &projection, &pool)?
+            } else {
+                vegetation::polygons_from_sheets_on(
+                    &sheets,
+                    options.grid_alignment,
+                    rows,
+                    &params,
+                    &projection,
+                    &pool,
+                )?
+            }
         } else {
-            vegetation::polygons_from_sheets_on(
-                &sheets,
-                options.grid_alignment,
-                rows,
-                &params,
-                &projection,
-                &pool,
-            )?
-        }
-    } else {
-        let mosaic = raster::read_mosaic_aligned(&sheets, options.grid_alignment)?;
-        info!(
-            "vegetation mosaic: {}x{} pixels",
-            mosaic.width, mosaic.height
-        );
-        vegetation::polygons_on(mosaic, &params, &projection, &pool)?
-    };
+            let mosaic = raster::read_mosaic_aligned(&sheets, options.grid_alignment)?;
+            info!(
+                "vegetation mosaic: {}x{} pixels",
+                mosaic.width, mosaic.height
+            );
+            vegetation::polygons_on(mosaic, &params, &projection, &pool)?
+        };
+        Ok::<_, anyhow::Error>((
+            vegetation,
+            overview_years.map(|job| job.join().expect("scan year range panicked")),
+            detail_years.join().expect("scan year range panicked"),
+        ))
+    })?;
+    features.vegetation = vegetation;
     info!(
         "vegetation: {} polygons ({:.1?})",
         features.vegetation.len(),
@@ -325,7 +342,9 @@ pub fn build(runs: &Path, out_dir: &Path, options: &BuildOptions) -> anyhow::Res
         .filter(|&z| z < options.zoom)
         .map(|z| (z, features.overview_on(&pool)));
     if let Some((z, lighter)) = &overview {
-        let years = scan_year_ranges(&sheets, &projection, *z);
+        let years = overview_years
+            .as_ref()
+            .expect("overview scan years were resolved with the overview zoom");
         let builder = TileBuilder {
             features: lighter,
             zoom: *z,
@@ -335,7 +354,7 @@ pub fn build(runs: &Path, out_dir: &Path, options: &BuildOptions) -> anyhow::Res
             out_dir,
             options,
             &builder,
-            &years,
+            years,
             &pool,
             |tile| {
                 stats.overview_tiles += 1;
@@ -357,7 +376,7 @@ pub fn build(runs: &Path, out_dir: &Path, options: &BuildOptions) -> anyhow::Res
         .map(|(z, _)| *z)
         .unwrap_or(options.zoom);
     drop(overview);
-    let years = scan_year_ranges(&sheets, &projection, options.zoom);
+    let years = &detail_years;
     let builder = TileBuilder {
         features: &features,
         zoom: options.zoom,
@@ -367,7 +386,7 @@ pub fn build(runs: &Path, out_dir: &Path, options: &BuildOptions) -> anyhow::Res
         out_dir,
         options,
         &builder,
-        &years,
+        years,
         &pool,
         |tile| {
             stats.tiles += 1;
