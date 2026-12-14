@@ -2,7 +2,6 @@ use log::debug;
 use log::info;
 use pullauta::config::Config;
 use pullauta::io::fs::FileSystem;
-use pullauta::io::fs::memory::MemoryFileSystem;
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -740,9 +739,24 @@ fn main() {
             )
             .unwrap_or_else(batch_failed);
 
-            // copy the output files back to disk
-            cli_result("batch", std::fs::create_dir_all(&config.batchoutfolder));
-            for path in cli_result("batch", fs.list(&config.batchoutfolder)) {
+            // copy outputs back to disk. batchoutfolder is the map output. Working
+            // directories (temp{thread}, and temp_{tile}_dir when savetempfolders
+            // is set) sit next to it and are part of the on-disk result too.
+            info!(
+                "Copying {} from memory fs to disk",
+                config.batchoutfolder.as_str()
+            );
+            cli_result(
+                "batch",
+                fs.save_to_disk(&config.batchoutfolder, &config.batchoutfolder),
+            );
+            for path in cli_result("batch", fs.list(".")) {
+                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                if !name.starts_with("temp") {
+                    continue;
+                }
                 info!("Copying {} from memory fs to disk", path.display());
                 cli_result("batch", fs.save_to_disk(&path, &path));
             }
@@ -802,15 +816,23 @@ fn main() {
                 ),
             );
 
-            // now write the output files to disk
-            fn copy(fs: &MemoryFileSystem, name: &str) {
-                if fs.exists(name) {
+            // now write the output files to disk. The thread id is part of the
+            // rendered file name (`pullautus.png` only when it is empty).
+            for name in [
+                format!("pullautus{thread}.png"),
+                format!("pullautus{thread}.pgw"),
+                format!("pullautus_depr{thread}.png"),
+                format!("pullautus_depr{thread}.pgw"),
+            ] {
+                if fs.exists(&name) {
                     info!("Copying {name} from memory fs to disk");
-                    cli_result("process tile", fs.save_to_disk(name, name));
+                    cli_result("process tile", fs.save_to_disk(&name, &name));
                 }
             }
-            copy(&fs, "pullautus.png");
-            copy(&fs, "pullautus_depr.png");
+            if fs.exists(&tmpfolder) {
+                info!("Copying {} from memory fs to disk", tmpfolder.display());
+                cli_result("process tile", fs.save_to_disk(&tmpfolder, &tmpfolder));
+            }
         } else {
             cli_result(
                 "process tile",
