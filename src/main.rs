@@ -2,6 +2,7 @@ use log::debug;
 use log::info;
 use pullauta::config::Config;
 use pullauta::io::fs::FileSystem;
+use rayon::prelude::*;
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -713,23 +714,27 @@ fn main() {
             let fs = pullauta::io::fs::memory::MemoryFileSystem::new();
 
             cli_result("batch", fs.create_dir_all(&config.lazfolder));
+            let mut inputs = Vec::new();
             for file in cli_result("batch", fs::read_dir(&config.lazfolder)) {
                 let file = cli_result("batch", file);
                 let kind = cli_result("batch", file.file_type());
                 if kind.is_dir() {
                     continue;
                 }
-                let path = file.path();
-                println!("Copying {} into memory fs", path.display());
-                cli_result("batch", fs.load_from_disk(&path, &path));
+                inputs.push(file.path());
             }
-            // if there is an input vector file, copy it over as well
-
             if !config.vectorconf.is_empty() {
-                let path = Path::new(&config.vectorconf);
-                println!("Copying {} into memory fs", path.display());
-                cli_result("batch", fs.load_from_disk(path, path));
+                inputs.push(PathBuf::from(&config.vectorconf));
             }
+            // Reading the sheets is independent. The copy into memory happens after each
+            // file's directory entry is created, so the reads overlap.
+            cli_result(
+                "batch",
+                inputs.par_iter().try_for_each(|path| {
+                    println!("Copying {} into memory fs", path.display());
+                    fs.load_from_disk(path, path)
+                }),
+            );
 
             pullauta::process::launch_threads_for_targets(
                 fs.clone(),
