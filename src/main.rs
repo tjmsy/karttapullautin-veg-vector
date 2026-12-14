@@ -716,6 +716,10 @@ fn main() {
             cli_result("batch", fs.create_dir_all(&config.lazfolder));
             for file in cli_result("batch", fs::read_dir(&config.lazfolder)) {
                 let file = cli_result("batch", file);
+                let kind = cli_result("batch", file.file_type());
+                if kind.is_dir() {
+                    continue;
+                }
                 let path = file.path();
                 println!("Copying {} into memory fs", path.display());
                 cli_result("batch", fs.load_from_disk(&path, &path));
