@@ -120,14 +120,7 @@ impl MemoryFileSystem {
     /// Clone the shared bytes and drop the tree lock before the caller reads them.
     fn read_bytes(&self, path: &Path) -> io::Result<FileData> {
         let root = self.root.read().expect("root lock poisoned");
-        let parent = file_parent(path)?;
-        let dir = root.get_directory(parent)?;
-        let name = file_name(path)?;
-        let file = dir
-            .files
-            .get(&name)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "file not found"))?;
-        Ok(file.data.read().expect("file data lock poisoned").clone())
+        Ok(root.file(path)?.snapshot())
     }
 
     /// Same as [`FileSystem::create`], but the concrete writer can reserve its buffer.
@@ -149,12 +142,12 @@ impl MemoryFileSystem {
         // already cloned the previous bytes keep that snapshot. The writer publishes its buffer
         // into this new Arc when it is dropped, so a second create() cannot be clobbered by an
         // older writer finishing later.
-        let data_link = Arc::new(RwLock::new(FileData::new()));
+        let entry = FileEntry::new();
         let writer = WritableFile {
             data: io::Cursor::new(Vec::new()),
-            data_link: data_link.clone(),
+            data_link: entry.data.clone(),
         };
-        dir.files.insert(name, FileEntry { data: data_link });
+        dir.files.insert(name, entry);
         Ok(writer)
     }
 }
@@ -174,6 +167,28 @@ impl Root {
     fn get_directory_mut(&mut self, path: impl AsRef<Path>) -> Result<&mut Directory, io::Error> {
         let parts = self.resolve_path(path.as_ref())?;
         self.0.descend_mut(&parts)
+    }
+
+    fn file(&self, path: &Path) -> Result<&FileEntry, io::Error> {
+        let parent = file_parent(path)?;
+        let name = file_name(path)?;
+        self.get_directory(parent)?
+            .files
+            .get(&name)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "file not found"))
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        let Ok(name) = file_name(path) else {
+            return false;
+        };
+        let Ok(dir) = self.get_directory(parent) else {
+            return false;
+        };
+        dir.subdirs.contains_key(&name) || dir.files.contains_key(&name)
     }
 
     /// Resolve a path to the directory names under the single virtual root.
@@ -267,6 +282,10 @@ impl FileEntry {
         Self {
             data: Arc::new(RwLock::new(FileData::new())),
         }
+    }
+
+    fn snapshot(&self) -> FileData {
+        self.data.read().expect("file data lock poisoned").clone()
     }
 }
 impl std::fmt::Debug for FileData {
@@ -377,51 +396,18 @@ impl FileSystem for MemoryFileSystem {
     }
 
     fn exists(&self, path: impl AsRef<Path>) -> bool {
-        let root = self.root.read().expect("root lock poisoned");
-        let path = path.as_ref();
-
-        let Some(parent) = path.parent() else {
-            return false;
-        };
-
-        // find the directory or return false if it does not exist
-        let Some(dir) = root.get_directory(parent).ok() else {
-            return false;
-        };
-
-        // get file / directory name
-        let Ok(name) = file_name(path) else {
-            return false;
-        };
-
-        // check if it exists as a directory or file
-        dir.subdirs.contains_key(&name) || dir.files.contains_key(&name)
+        self.root
+            .read()
+            .expect("root lock poisoned")
+            .contains(path.as_ref())
     }
 
     fn open(
         &self,
         path: impl AsRef<Path>,
     ) -> Result<impl BufRead + Seek + Send + 'static, io::Error> {
-        let root = self.root.read().expect("root lock poisoned");
-        let path = path.as_ref();
-
-        let parent = file_parent(path)?;
-
-        // find the directory
-        let dir = root.get_directory(parent)?;
-
-        // get file name
-        let name = file_name(path)?;
-
-        // get the file entry
-        let file = match dir.files.get(&name) {
-            Some(file) => file,
-            None => return Err(io::Error::new(io::ErrorKind::NotFound, "file not found")),
-        };
-
-        // Snapshot the bytes. Readers keep this Arc after a later create() replaces the file.
-        let data = file.data.read().expect("file data lock poisoned").clone();
-        Ok(io::Cursor::new(data))
+        // Readers keep this Arc after a later create() replaces the file.
+        Ok(io::Cursor::new(self.read_bytes(path.as_ref())?))
     }
 
     fn create(&self, path: impl AsRef<Path>) -> Result<impl Write + Seek, io::Error> {
@@ -486,25 +472,7 @@ impl FileSystem for MemoryFileSystem {
     }
 
     fn file_size(&self, path: impl AsRef<Path>) -> Result<u64, io::Error> {
-        let root = self.root.read().expect("root lock poisoned");
-        let path = path.as_ref();
-
-        let parent = file_parent(path)?;
-
-        // find the directory
-        let dir = root.get_directory(parent)?;
-
-        // get file name
-        let name = file_name(path)?;
-
-        // get the file entry
-        let file = match dir.files.get(&name) {
-            Some(file) => file,
-            None => return Err(io::Error::new(io::ErrorKind::NotFound, "file not found")),
-        };
-
-        let data = file.data.read().expect("file data lock poisoned");
-        Ok(data.0.len() as u64)
+        Ok(self.read_bytes(path.as_ref())?.0.len() as u64)
     }
 
     fn copy(&self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<(), io::Error> {
@@ -512,25 +480,8 @@ impl FileSystem for MemoryFileSystem {
         let from = from.as_ref();
         let to = to.as_ref();
 
-        let from_parent = file_parent(from)?;
         let to_parent = file_parent(to)?;
-
-        // find the from directory
-        let from_dir = root.get_directory(from_parent)?;
-
-        // get the from file entry and clone the data
-        let from_name = file_name(from)?;
-        let from_file = match from_dir.files.get(&from_name) {
-            Some(file) => file,
-            None => return Err(io::Error::new(io::ErrorKind::NotFound, "file not found")),
-        };
-        let from_data = from_file
-            .data
-            .read()
-            .expect("file data lock poisoned")
-            .clone();
-
-        // find the to directory
+        let from_data = root.file(from)?.snapshot();
         let to_dir = root.get_directory_mut(to_parent)?;
 
         // get file names
@@ -555,12 +506,7 @@ impl FileSystem for MemoryFileSystem {
         {
             let root = self.root.read().expect("root lock poisoned");
             if canonical_file_path(&root, from)? == canonical_file_path(&root, to)? {
-                let parent = file_parent(from)?;
-                let dir = root.get_directory(parent)?;
-                let name = file_name(from)?;
-                if !dir.files.contains_key(&name) {
-                    return Err(io::Error::new(io::ErrorKind::NotFound, "file not found"));
-                }
+                root.file(from)?;
                 return Ok(());
             }
         }
