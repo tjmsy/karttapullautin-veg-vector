@@ -84,6 +84,24 @@ fn write_vegetation_pgw(
 }
 
 /// Run `side` while `main` runs on this thread. The browser build has no threads, so it runs `side` first.
+/// Files a vegetation-only vector run keeps in each saved temp folder.
+pub(crate) const VEGETATION_RUN_FILES: &[&str] = &[
+    "vegetation.png",
+    "vegetation.pgw",
+    "water.txt",
+    "scan_year.txt",
+];
+
+/// The temp directory only needs the vegetation run files.
+///
+/// `savetempfiles` without a batch folder copy still leaves the other layers in
+/// `temp`, so a single file can be inspected or processed again.
+pub(crate) fn vegetation_temp_is_reduced(config: &Config) -> bool {
+    config.vegeonly
+        && config.vector_output
+        && (!config.savetempfiles || (config.batch && config.savetempfolders))
+}
+
 fn beside<T: Send, U>(side: impl FnOnce() -> T + Send, main: impl FnOnce() -> U) -> (T, U) {
     #[cfg(not(target_family = "wasm"))]
     {
@@ -609,10 +627,7 @@ fn makevege_impl(
 
     let vegetation_tiles_only =
         config.vegeonly && config.vector_output && !config.savetempfiles && !vege_bitmode;
-    // A batch vegetation folder keeps vegetation.png, not the yellow and green layers.
-    let keep_layer_files = !config.vegeonly
-        || !config.vector_output
-        || (config.savetempfiles && !(config.batch && config.savetempfolders));
+    let keep_layer_files = !vegetation_temp_is_reduced(config);
     if keep_layer_files {
         let save_png = |image: &PalettedImage, name: &str| {
             image
@@ -879,6 +894,29 @@ mod tests {
     use crate::io::fs::memory::MemoryFileSystem;
     use crate::io::xyz::{XyzInternalWriter, XyzRecord};
     use std::sync::OnceLock;
+
+    #[test]
+    fn reduced_temp_is_only_the_batch_vegetation_folder() {
+        let mut config = Config::load_or_create_default().unwrap();
+        assert!(!vegetation_temp_is_reduced(&config));
+        config.vegeonly = true;
+        config.vector_output = true;
+        assert!(vegetation_temp_is_reduced(&config));
+        config.savetempfiles = true;
+        assert!(!vegetation_temp_is_reduced(&config));
+        config.batch = true;
+        config.savetempfolders = true;
+        assert!(vegetation_temp_is_reduced(&config));
+        assert_eq!(
+            VEGETATION_RUN_FILES,
+            [
+                "vegetation.png",
+                "vegetation.pgw",
+                "water.txt",
+                "scan_year.txt"
+            ]
+        );
+    }
 
     #[test]
     fn water_collected_during_vegetation_matches_separate_scan() {

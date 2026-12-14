@@ -1,5 +1,5 @@
 use anyhow::Context;
-use image::{GrayImage, RgbImage, RgbaImage};
+use image::{ImageBuffer, Pixel, RgbaImage};
 use itertools::izip;
 use las::{PointDataBuilder, Reader};
 use log::debug;
@@ -924,9 +924,9 @@ fn process_tile_inner(
         .map_err(|error| anyhow::anyhow!(error.to_string()))?
     };
     // Later stages read the grid in memory. The file is for cliffs, or for a temp
-    // directory that actually keeps it. The vegetation folder copy drops it.
+    // directory that actually keeps it.
     let save_heightmap = if vegeonly && config.vector_output {
-        config.savetempfiles && !(config.batch && config.savetempfolders)
+        !vegetation::vegetation_temp_is_reduced(config)
     } else if vegeonly {
         config.savetempfiles || config.savetempfolders
     } else {
@@ -1083,16 +1083,12 @@ fn process_tile_inner(
         timing.start_section("detecting buildings");
         blocks::blocks(fs, tmpfolder).map_err(|error| anyhow::anyhow!(error.to_string()))?;
     }
-    if config.vector_output && vegeonly {
+    if vegetation::vegetation_temp_is_reduced(config) {
         timing.start_section("temporary file cleanup");
-        // The per-tile folder copy keeps vegetation.png, its world file, water.txt
-        // and scan_year.txt. The point cloud and heightmap are not among them.
-        if !config.savetempfiles || (config.batch && config.savetempfolders) {
-            fs.remove_file(tmpfolder.join("xyztemp.xyz.bin"))?;
-            let heightmap = tmpfolder.join("xyz2.hmap");
-            if fs.exists(&heightmap) {
-                fs.remove_file(heightmap)?;
-            }
+        fs.remove_file(tmpfolder.join("xyztemp.xyz.bin"))?;
+        let heightmap = tmpfolder.join("xyz2.hmap");
+        if fs.exists(&heightmap) {
+            fs.remove_file(heightmap)?;
         }
     } else if config.vector_output && !vegeonly && !contoursonly && !cliffsonly {
         info!("Vector output");
@@ -1135,6 +1131,89 @@ fn process_tile_inner(
         info!("Skipped rendering");
     }
     info!("All done!");
+    Ok(())
+}
+
+fn write_world_file(fs: &impl FileSystem, path: &Path, values: [f64; 6]) -> anyhow::Result<()> {
+    let mut file = fs.create(path)?;
+    write!(
+        file,
+        "{}\r\n{}\r\n{}\r\n{}\r\n{}\r\n{}\r\n",
+        values[0], values[1], values[2], values[3], values[4], values[5]
+    )?;
+    Ok(())
+}
+
+/// Read a world file, write it with the tile origin, and return the pixel shift.
+fn shift_world_file(
+    fs: &impl FileSystem,
+    source: &Path,
+    dest: &Path,
+    minx: f64,
+    maxy: f64,
+) -> anyhow::Result<(f64, f64)> {
+    let [scale_x, shear_y, shear_x, scale_y, origin_x, origin_y] = read_world_file(fs, source)?;
+    let dx = minx - origin_x;
+    let dy = -maxy + origin_y;
+    write_world_file(
+        fs,
+        dest,
+        [
+            scale_x,
+            shear_y,
+            shear_x,
+            scale_y,
+            minx + scale_x / 2.0,
+            maxy - scale_x / 2.0,
+        ],
+    )?;
+    Ok((dx, dy))
+}
+
+fn write_cropped_png<P>(
+    fs: &impl FileSystem,
+    source: &ImageBuffer<P, Vec<u8>>,
+    dest: &Path,
+    size: (u32, u32),
+    at: (i64, i64),
+    background: P,
+) -> anyhow::Result<()>
+where
+    P: Pixel<Subpixel = u8> + image::PixelWithColorType,
+{
+    let mut canvas = ImageBuffer::from_pixel(size.0, size.1, background);
+    image::imageops::overlay(&mut canvas, source, at.0, at.1);
+    canvas.write_to(&mut fs.create(dest)?, image::ImageFormat::Png)?;
+    Ok(())
+}
+
+fn crop_lines_if_present(
+    fs: &impl FileSystem,
+    source: &Path,
+    dest: &Path,
+    output_dxf: bool,
+    bounds: [f64; 4],
+) -> anyhow::Result<()> {
+    if fs.exists(source) {
+        let [minx, miny, maxx, maxy] = bounds;
+        crop::polylinebindxfcrop(fs, source, dest, output_dxf, minx, miny, maxx, maxy)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    }
+    Ok(())
+}
+
+fn crop_points_if_present(
+    fs: &impl FileSystem,
+    source: &Path,
+    dest: &Path,
+    output_dxf: bool,
+    bounds: [f64; 4],
+) -> anyhow::Result<()> {
+    if fs.exists(source) {
+        let [minx, miny, maxx, maxy] = bounds;
+        crop::pointbindxfcrop(fs, source, dest, output_dxf, minx, miny, maxx, maxy)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    }
     Ok(())
 }
 
@@ -1238,305 +1317,172 @@ pub fn batch_process<T: Into<PreparedTile>>(
 
                 // Full-map rendering is the only producer of pullautus*.png.
                 if !vegeonly {
-                    let tfw_in = PathBuf::from(format!("pullautus{thread}.pgw"));
-                    if fs.exists(&tfw_in) {
-                        let [tfw0, tfw1, tfw2, tfw3, tfw4, tfw5] = read_world_file(fs, &tfw_in)?;
-
-                        let dx = minx - tfw4;
-                        let dy = -maxy + tfw5;
-
-                        let mut pgw_file_out = fs.create(&tfw_in)?;
-                        write!(
-                            &mut pgw_file_out,
-                            "{}\r\n{}\r\n{}\r\n{}\r\n{}\r\n{}\r\n",
-                            tfw0,
-                            tfw1,
-                            tfw2,
-                            tfw3,
-                            minx + tfw0 / 2.0,
-                            maxy - tfw0 / 2.0
-                        )?;
-
-                        drop(pgw_file_out);
-                        fs.copy(
-                            Path::new(&format!("pullautus{thread}.pgw")),
-                            Path::new(&format!("pullautus_depr{thread}.pgw")),
-                        )?;
-
-                        let orig_img = fs.read_image_png(format!("pullautus{thread}.png"))?;
-                        let mut img = RgbImage::from_pixel(
-                            crop_canvas_dimension(maxx - minx, scalefactor)?,
-                            crop_canvas_dimension(maxy - miny, scalefactor)?,
-                            WHITE_RGB,
-                        );
-                        image::imageops::overlay(
-                            &mut img,
-                            &orig_img.to_rgb8(),
-                            (-dx * PX_PER_M / scalefactor) as i64,
-                            (-dy * PX_PER_M / scalefactor) as i64,
-                        );
-
-                        img.write_to(
-                            &mut fs.create(format!("pullautus{thread}.png"))?,
-                            image::ImageFormat::Png,
-                        )?;
-
-                        let orig_img = fs.read_image_png(format!("pullautus_depr{thread}.png"))?;
-                        let mut img = RgbImage::from_pixel(
-                            crop_canvas_dimension(maxx - minx, scalefactor)?,
-                            crop_canvas_dimension(maxy - miny, scalefactor)?,
-                            WHITE_RGB,
-                        );
-                        image::imageops::overlay(
-                            &mut img,
-                            &orig_img.to_rgb8(),
-                            (-dx * PX_PER_M / scalefactor) as i64,
-                            (-dy * PX_PER_M / scalefactor) as i64,
-                        );
-
-                        img.write_to(
-                            &mut fs.create(format!("pullautus_depr{thread}.png"))?,
-                            image::ImageFormat::Png,
-                        )?;
-
+                    let world = PathBuf::from(format!("pullautus{thread}.pgw"));
+                    if fs.exists(&world) {
+                        let (dx, dy) = shift_world_file(fs, &world, &world, minx, maxy)?;
+                        let deprived = PathBuf::from(format!("pullautus_depr{thread}.pgw"));
+                        fs.copy(&world, &deprived)?;
+                        let width = crop_canvas_dimension(maxx - minx, scalefactor)?;
+                        let height = crop_canvas_dimension(maxy - miny, scalefactor)?;
+                        let x = (-dx * PX_PER_M / scalefactor) as i64;
+                        let y = (-dy * PX_PER_M / scalefactor) as i64;
+                        for name in [
+                            format!("pullautus{thread}.png"),
+                            format!("pullautus_depr{thread}.png"),
+                        ] {
+                            let image = fs.read_image_png(&name)?.to_rgb8();
+                            write_cropped_png(
+                                fs,
+                                &image,
+                                Path::new(&name),
+                                (width, height),
+                                (x, y),
+                                WHITE_RGB,
+                            )?;
+                        }
                         fs.copy(format!("pullautus{thread}.png"), outfile)?;
-                        fs.copy(
-                            format!("pullautus{thread}.pgw"),
-                            format!("{batchoutfolder}/{laz}.pgw"),
-                        )?;
+                        fs.copy(&world, format!("{batchoutfolder}/{laz}.pgw"))?;
                         fs.copy(
                             format!("pullautus_depr{thread}.png"),
                             format!("{batchoutfolder}/{laz}_depr.png"),
                         )?;
-                        fs.copy(
-                            format!("pullautus_depr{thread}.pgw"),
-                            format!("{batchoutfolder}/{laz}_depr.pgw"),
-                        )?;
+                        fs.copy(&deprived, format!("{batchoutfolder}/{laz}_depr.pgw"))?;
                     }
                 }
 
                 if savetempfiles {
                     if !contoursonly && !cliffsonly {
-                        let path = format!("temp{thread}/undergrowth.pgw");
-                        let tfw_in = Path::new(&path);
-                        let [tfw0, tfw1, tfw2, tfw3, tfw4, tfw5] = read_world_file(fs, tfw_in)?;
-
-                        let dx = minx - tfw4;
-                        let dy = -maxy + tfw5;
-
-                        let mut pgw_file_out = fs.create(PathBuf::from(&format!(
-                            "{batchoutfolder}/{laz}_undergrowth.pgw"
-                        )))?;
-                        write!(
-                            &mut pgw_file_out,
-                            "{}\r\n{}\r\n{}\r\n{}\r\n{}\r\n{}\r\n",
-                            tfw0,
-                            tfw1,
-                            tfw2,
-                            tfw3,
-                            minx + tfw0 / 2.0,
-                            maxy - tfw0 / 2.0
+                        let (dx, dy) = shift_world_file(
+                            fs,
+                            Path::new(&format!("temp{thread}/undergrowth.pgw")),
+                            Path::new(&format!("{batchoutfolder}/{laz}_undergrowth.pgw")),
+                            minx,
+                            maxy,
                         )?;
-                        drop(pgw_file_out);
-
-                        let mut orig_img_reader = image::ImageReader::new(
-                            fs.open(format!("temp{thread}/undergrowth.png"))?,
-                        );
-                        orig_img_reader.set_format(image::ImageFormat::Png);
-                        orig_img_reader.no_limits();
-                        let orig_img = orig_img_reader.decode()?;
-                        let mut img = RgbaImage::from_pixel(
-                            crop_canvas_dimension(maxx - minx, scalefactor)?,
-                            crop_canvas_dimension(maxy - miny, scalefactor)?,
+                        let undergrowth = fs
+                            .read_image_png(format!("temp{thread}/undergrowth.png"))?
+                            .to_rgba8();
+                        write_cropped_png(
+                            fs,
+                            &undergrowth,
+                            Path::new(&format!("{batchoutfolder}/{laz}_undergrowth.png")),
+                            (
+                                crop_canvas_dimension(maxx - minx, scalefactor)?,
+                                crop_canvas_dimension(maxy - miny, scalefactor)?,
+                            ),
+                            (
+                                (-dx * PX_PER_M / scalefactor) as i64,
+                                (-dy * PX_PER_M / scalefactor) as i64,
+                            ),
                             TRANSPARENT_WHITE_RGBA,
-                        );
-                        image::imageops::overlay(
-                            &mut img,
-                            &orig_img,
-                            (-dx * PX_PER_M / scalefactor) as i64,
-                            (-dy * PX_PER_M / scalefactor) as i64,
-                        );
-
-                        img.write_to(
-                            &mut fs.create(format!("{batchoutfolder}/{laz}_undergrowth.png"))?,
-                            image::ImageFormat::Png,
                         )?;
 
-                        let mut orig_img_reader = image::ImageReader::new(
-                            fs.open(format!("temp{thread}/vegetation.png"))?,
-                        );
-                        orig_img_reader.set_format(image::ImageFormat::Png);
-                        orig_img_reader.no_limits();
-                        let orig_img = orig_img_reader.decode()?;
-                        let mut img = RgbImage::from_pixel(
-                            checked_image_dimension(maxx - minx + GRID_PIXEL_SIZE_M)?,
-                            checked_image_dimension(maxy - miny + GRID_PIXEL_SIZE_M)?,
+                        let vegetation = fs
+                            .read_image_png(format!("temp{thread}/vegetation.png"))?
+                            .to_rgb8();
+                        let width = checked_image_dimension(maxx - minx + GRID_PIXEL_SIZE_M)?;
+                        let height = checked_image_dimension(maxy - miny + GRID_PIXEL_SIZE_M)?;
+                        write_cropped_png(
+                            fs,
+                            &vegetation,
+                            Path::new(&format!("{batchoutfolder}/{laz}_vege.png")),
+                            (width, height),
+                            (-dx as i64, -dy as i64),
                             WHITE_RGB,
-                        );
-                        image::imageops::overlay(
-                            &mut img,
-                            &orig_img.to_rgb8(),
-                            -dx as i64,
-                            -dy as i64,
-                        );
-
-                        img.write_to(
-                            &mut fs.create(format!("{batchoutfolder}/{laz}_vege.png"))?,
-                            image::ImageFormat::Png,
                         )?;
-
-                        let mut pgw_file_out =
-                            fs.create(format!("{batchoutfolder}/{laz}_vege.pgw"))?;
+                        // Keep the literal 1.0. Formatting the f64 would print `1`.
+                        let vege_world = format!("{batchoutfolder}/{laz}_vege.pgw");
                         write!(
-                            &mut pgw_file_out,
+                            fs.create(&vege_world)?,
                             "1.0\r\n0.0\r\n0.0\r\n-1.0\r\n{}\r\n{}\r\n",
                             minx + GRID_PIXEL_SIZE_M / 2.0,
                             maxy - GRID_PIXEL_SIZE_M / 2.0
                         )?;
 
-                        drop(pgw_file_out);
-
                         if vege_bitmode {
-                            let orig_img =
-                                fs.read_image_png(format!("temp{thread}/vegetation_bit.png"))?;
-                            let mut img = GrayImage::from_pixel(
-                                checked_image_dimension(maxx - minx + GRID_PIXEL_SIZE_M)?,
-                                checked_image_dimension(maxy - miny + GRID_PIXEL_SIZE_M)?,
-                                BLACK_LUMA,
-                            );
-                            image::imageops::overlay(
-                                &mut img,
-                                &orig_img.to_luma8(),
-                                -dx as i64,
-                                -dy as i64,
-                            );
-                            img.write_to(
-                                &mut fs.create(format!("{batchoutfolder}/{laz}_vege_bit.png"))?,
-                                image::ImageFormat::Png,
-                            )?;
-
-                            let orig_img =
-                                fs.read_image_png(format!("temp{thread}/undergrowth_bit.png"))?;
-                            let mut img = GrayImage::from_pixel(
-                                checked_image_dimension(maxx - minx + GRID_PIXEL_SIZE_M)?,
-                                checked_image_dimension(maxy - miny + GRID_PIXEL_SIZE_M)?,
-                                BLACK_LUMA,
-                            );
-                            image::imageops::overlay(
-                                &mut img,
-                                &orig_img.to_luma8(),
-                                -dx as i64,
-                                -dy as i64,
-                            );
-                            img.write_to(
-                                &mut fs.create(format!(
-                                    "{batchoutfolder}/{laz}_undergrowth_bit.png"
-                                ))?,
-                                image::ImageFormat::Png,
-                            )?;
-
-                            fs.copy(
-                                format!("{batchoutfolder}/{laz}_vege.pgw"),
-                                format!("{batchoutfolder}/{laz}_vege_bit.pgw"),
-                            )?;
-
-                            fs.copy(
-                                format!("{batchoutfolder}/{laz}_vege.pgw"),
-                                format!("{batchoutfolder}/{laz}_undergrowth_bit.pgw"),
-                            )?;
+                            for (source, dest) in [
+                                (
+                                    format!("temp{thread}/vegetation_bit.png"),
+                                    format!("{batchoutfolder}/{laz}_vege_bit.png"),
+                                ),
+                                (
+                                    format!("temp{thread}/undergrowth_bit.png"),
+                                    format!("{batchoutfolder}/{laz}_undergrowth_bit.png"),
+                                ),
+                            ] {
+                                let image = fs.read_image_png(&source)?.to_luma8();
+                                write_cropped_png(
+                                    fs,
+                                    &image,
+                                    Path::new(&dest),
+                                    (width, height),
+                                    (-dx as i64, -dy as i64),
+                                    BLACK_LUMA,
+                                )?;
+                            }
+                            for name in ["vege_bit.pgw", "undergrowth_bit.pgw"] {
+                                fs.copy(&vege_world, format!("{batchoutfolder}/{laz}_{name}"))?;
+                            }
                         }
                     }
 
                     if !vegeonly {
-                        let out2_path = PathBuf::from(format!("temp{thread}/out2.dxf.bin"));
-                        if fs.exists(&out2_path) {
-                            crop::polylinebindxfcrop(
+                        let bounds = [minx, miny, maxx, maxy];
+                        crop_lines_if_present(
+                            fs,
+                            Path::new(&format!("temp{thread}/out2.dxf.bin")),
+                            Path::new(&format!("{batchoutfolder}/{laz}_contours.dxf.bin")),
+                            conf.output_dxf,
+                            bounds,
+                        )?;
+                        for name in ["c2g", "c3g", "contours03", "detected", "formlines"] {
+                            crop_lines_if_present(
                                 fs,
-                                &out2_path,
-                                Path::new(&format!("{batchoutfolder}/{laz}_contours.dxf.bin")),
+                                Path::new(&format!("temp{thread}/{name}.dxf.bin")),
+                                Path::new(&format!("{batchoutfolder}/{laz}_{name}.dxf.bin")),
                                 conf.output_dxf,
-                                minx,
-                                miny,
-                                maxx,
-                                maxy,
-                            )
-                            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                                bounds,
+                            )?;
                         }
-                        let dxf_files = ["c2g", "c3g", "contours03", "detected", "formlines"];
-                        for dxf_file in dxf_files.iter() {
-                            let dxf_path =
-                                PathBuf::from(format!("temp{thread}/{dxf_file}.dxf.bin"));
-                            if fs.exists(&dxf_path) {
-                                crop::polylinebindxfcrop(
-                                    fs,
-                                    &dxf_path,
-                                    Path::new(&format!(
-                                        "{batchoutfolder}/{laz}_{dxf_file}.dxf.bin"
-                                    )),
-                                    conf.output_dxf,
-                                    minx,
-                                    miny,
-                                    maxx,
-                                    maxy,
-                                )
-                                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-                            }
-                        }
-                        let dotknolls_file =
-                            PathBuf::from(format!("temp{thread}/dotknolls.dxf.bin"));
-                        if fs.exists(&dotknolls_file) {
-                            crop::pointbindxfcrop(
-                                fs,
-                                &dotknolls_file,
-                                Path::new(&format!("{batchoutfolder}/{laz}_dotknolls.dxf.bin")),
-                                conf.output_dxf,
-                                minx,
-                                miny,
-                                maxx,
-                                maxy,
-                            )
-                            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-                        }
+                        crop_points_if_present(
+                            fs,
+                            Path::new(&format!("temp{thread}/dotknolls.dxf.bin")),
+                            Path::new(&format!("{batchoutfolder}/{laz}_dotknolls.dxf.bin")),
+                            conf.output_dxf,
+                            bounds,
+                        )?;
                     }
                 }
 
                 if !vegeonly {
-                    let basemap_file = PathBuf::from(format!("temp{thread}/basemap.dxf.bin"));
-                    if fs.exists(&basemap_file) {
-                        crop::polylinebindxfcrop(
-                            fs,
-                            &basemap_file,
-                            Path::new(&format!("{batchoutfolder}/{laz}_basemap.dxf.bin")),
-                            conf.output_dxf,
-                            minx,
-                            miny,
-                            maxx,
-                            maxy,
-                        )
-                        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-                    }
+                    crop_lines_if_present(
+                        fs,
+                        Path::new(&format!("temp{thread}/basemap.dxf.bin")),
+                        Path::new(&format!("{batchoutfolder}/{laz}_basemap.dxf.bin")),
+                        conf.output_dxf,
+                        [minx, miny, maxx, maxy],
+                    )?;
                 }
                 if savetempfolders {
-                    fs.create_dir_all(format!("temp_{laz}_dir"))?;
-                    for path in fs.list(format!("temp{thread}"))? {
-                        if fs.exists(&path) {
-                            let Some(filename) = path.file_name().and_then(|name| name.to_str())
-                            else {
-                                continue;
-                            };
-                            if vegeonly
-                                && conf.vector_output
-                                && ![
-                                    "vegetation.png",
-                                    "vegetation.pgw",
-                                    "water.txt",
-                                    "scan_year.txt",
-                                ]
-                                .contains(&filename)
-                            {
+                    let saved = PathBuf::from(format!("temp_{laz}_dir"));
+                    fs.create_dir_all(&saved)?;
+                    let temp = PathBuf::from(format!("temp{thread}"));
+                    if vegeonly && conf.vector_output {
+                        for name in vegetation::VEGETATION_RUN_FILES {
+                            let path = temp.join(name);
+                            if fs.exists(&path) {
+                                fs.copy(&path, saved.join(name))?;
+                            }
+                        }
+                    } else {
+                        for path in fs.list(&temp)? {
+                            if !fs.exists(&path) {
                                 continue;
                             }
-                            fs.copy(&path, Path::new(&format!("temp_{laz}_dir/{filename}")))?;
+                            let Some(filename) = path.file_name() else {
+                                continue;
+                            };
+                            fs.copy(&path, saved.join(filename))?;
                         }
                     }
                 }
