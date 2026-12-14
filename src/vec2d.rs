@@ -99,12 +99,13 @@ impl<T> std::ops::IndexMut<(usize, usize)> for Vec2D<T> {
     }
 }
 
-/// Implement the FromToBytes trait for Vec2D<T> where T implements FromToBytes.
-impl<T: FromToBytes> FromToBytes for Vec2D<T> {
-    fn from_bytes<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
-        let w = usize::from_bytes(reader)?;
-        let h = usize::from_bytes(reader)?;
-
+impl<T: FromToBytes> Vec2D<T> {
+    /// Read a grid whose width and height were already consumed from `reader`.
+    pub(crate) fn from_counted_bytes<R: std::io::Read>(
+        reader: &mut R,
+        w: usize,
+        h: usize,
+    ) -> std::io::Result<Self> {
         let len = w.checked_mul(h).ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -116,6 +117,15 @@ impl<T: FromToBytes> FromToBytes for Vec2D<T> {
             w,
             h,
         })
+    }
+}
+
+/// Implement the FromToBytes trait for Vec2D<T> where T implements FromToBytes.
+impl<T: FromToBytes> FromToBytes for Vec2D<T> {
+    fn from_bytes<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let w = usize::from_bytes(reader)?;
+        let h = usize::from_bytes(reader)?;
+        Self::from_counted_bytes(reader, w, h)
     }
 
     fn to_bytes<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {

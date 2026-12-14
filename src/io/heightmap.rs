@@ -90,16 +90,12 @@ impl HeightMap {
 
 impl FromToBytes for HeightMap {
     fn from_bytes<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
-        let xoffset = f64::from_bytes(reader)?;
-        let yoffset = f64::from_bytes(reader)?;
-        let scale = f64::from_bytes(reader)?;
-        let data = Vec2D::from_bytes(reader)?;
-
+        let layout = Self::read_layout(reader)?;
         Ok(HeightMap {
-            xoffset,
-            yoffset,
-            scale,
-            grid: data,
+            xoffset: layout.xoffset,
+            yoffset: layout.yoffset,
+            scale: layout.scale,
+            grid: Vec2D::from_counted_bytes(reader, layout.width, layout.height)?,
         })
     }
 
