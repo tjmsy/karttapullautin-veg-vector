@@ -717,6 +717,9 @@ fn process_tile_inner(
         .to_lowercase();
 
     let target_file = tmpfolder.join("xyztemp.xyz.bin");
+    // Single-file conversion already sees every stored point. Recording the
+    // bounds here lets the heightmap skip a second read of xyztemp.xyz.bin.
+    let mut converted_bounds = None;
 
     if filename.ends_with(".xyz") {
         // if we are here we don't know if the file has at least 6 columns, but we assume that it is in the format
@@ -730,6 +733,11 @@ fn process_tile_inner(
         read_lines_no_alloc(fs, input_file, |line| {
             line_number += 1;
             if let Some(record) = parse_xyz_line(line, line_number)? {
+                if bounds.is_none() {
+                    converted_bounds
+                        .get_or_insert_with(contours::PointBounds::default)
+                        .add(record.x, record.y, record.z);
+                }
                 writer.write_records(&[record])?;
             }
             Ok(())
@@ -784,7 +792,7 @@ fn process_tile_inner(
                 pd.return_number()
             ) {
                 if thinfactor == 1.0 || rng.sample(randdist) {
-                    records.push(crate::io::xyz::XyzRecord {
+                    let record = crate::io::xyz::XyzRecord {
                         x: pt_x * xfactor,
                         y: pt_y * yfactor,
                         z: (pt_z * zfactor + zoff) as f32,
@@ -792,7 +800,13 @@ fn process_tile_inner(
                         number_of_returns: pt_number_of_returns,
                         return_number: pt_return_number,
                         ..Default::default()
-                    });
+                    };
+                    if bounds.is_none() {
+                        converted_bounds
+                            .get_or_insert_with(contours::PointBounds::default)
+                            .add(record.x, record.y, record.z);
+                    }
+                    records.push(record);
                 }
             }
 
@@ -836,7 +850,7 @@ fn process_tile_inner(
         config,
         tmpfolder,
         "xyztemp.xyz.bin", //point cloud in
-        bounds,
+        bounds.or(converted_bounds),
         vegeonly && !cliffsonly && !contoursonly,
     )
     .map_err(|error| anyhow::anyhow!(error.to_string()))?;
