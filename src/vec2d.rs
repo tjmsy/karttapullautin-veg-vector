@@ -111,14 +111,8 @@ impl<T: FromToBytes> FromToBytes for Vec2D<T> {
                 "Vec2D dimensions overflow the platform size",
             )
         })?;
-        let mut data = Vec::new();
-        data.try_reserve_exact(len).map_err(std::io::Error::other)?;
-        for _ in 0..len {
-            data.push(T::from_bytes(reader)?);
-        }
-
         Ok(Vec2D {
-            data: data.into(),
+            data: T::read_vec(reader, len)?.into(),
             w,
             h,
         })
@@ -127,12 +121,7 @@ impl<T: FromToBytes> FromToBytes for Vec2D<T> {
     fn to_bytes<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
         self.w.to_bytes(writer)?;
         self.h.to_bytes(writer)?;
-
-        for item in self.data.iter() {
-            item.to_bytes(writer)?;
-        }
-
-        Ok(())
+        T::write_slice(&self.data, writer)
     }
 }
 
