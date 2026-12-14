@@ -499,20 +499,17 @@ pub(super) fn polygons_from_cached_strips(
             green_index.push_row_with(|x| is_green(row[x]));
         }
         for component in open_index.into_components(|cells| !too_small(params, cells)) {
-            let start = batch.collector.emitted.len();
-            batch.collector.open_component(component);
-            batch.account_from(start);
-            batch.flush(scope, false);
+            batch.absorb(scope, |collector| {
+                collector.open_component(component);
+                Ok(())
+            })?;
         }
         for component in green_index.into_components(|cells| !too_small(params, cells)) {
-            let start = batch.collector.emitted.len();
-            batch
-                .collector
-                .green_component(&mut source, component, (0, 0), None)?;
-            batch.account_from(start);
             // Flush between roots so nested areas and their parents stay
             // together, in the same draw order as one unbatched pass.
-            batch.flush(scope, false);
+            batch.absorb(scope, |collector| {
+                collector.green_component(&mut source, component, (0, 0), None)
+            })?;
         }
         drop(source);
         Ok(batch.finish(scope))
@@ -555,6 +552,26 @@ fn is_green(class: u8) -> bool {
 struct Collector<'a> {
     params: &'a Params,
     emitted: Vec<Emitted>,
+}
+
+fn visit_mask(
+    source: &mut impl ClassRows,
+    comp: &raster::Component,
+    ox: usize,
+    oy: usize,
+    mut visit: impl FnMut(usize, u8),
+) -> anyhow::Result<()> {
+    let (w, h) = (comp.w, comp.h);
+    for y in 0..h {
+        let row = source.row(oy + y)?;
+        for (x, &class) in row[ox..ox + w].iter().enumerate() {
+            let i = y * w + x;
+            if comp.mask.contains(i) {
+                visit(i, class);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn too_small(params: &Params, cells: usize) -> bool {
@@ -603,28 +620,19 @@ impl Collector<'_> {
         let (w, h) = (comp.w, comp.h);
         let mut lightest = u8::MAX;
         let mut darkest = 0;
-        for y in 0..h {
-            let row = source.row(oy + y)?;
-            for (x, &class) in row[ox..ox + w].iter().enumerate() {
-                if comp.mask.contains(y * w + x) {
-                    lightest = lightest.min(class);
-                    darkest = darkest.max(class);
-                }
-            }
-        }
+        visit_mask(source, &comp, ox, oy, |_i, class| {
+            lightest = lightest.min(class);
+            darkest = darkest.max(class);
+        })?;
         let threshold = u16::from(lightest) + u16::from(self.params.min_step);
         let mut sub_mask = None;
         if u16::from(darkest) >= threshold {
             let mut mask = raster::CellMask::new(w * h);
-            for y in 0..h {
-                let row = source.row(oy + y)?;
-                for (x, &class) in row[ox..ox + w].iter().enumerate() {
-                    let i = y * w + x;
-                    if comp.mask.contains(i) && u16::from(class) >= threshold {
-                        mask.set(i);
-                    }
+            visit_mask(source, &comp, ox, oy, |i, class| {
+                if u16::from(class) >= threshold {
+                    mask.set(i);
                 }
-            }
+            })?;
             sub_mask = Some(mask);
         }
         let index = self.emitted.len();
@@ -727,23 +735,18 @@ fn polygons_from_grid(
         // open land first, no nesting. Masks are built one component at a time.
         let open = raster::component_set(grid.w, grid.h, |i| grid.classes[i] == OPEN);
         open.for_each(keep, |comp| {
-            let start = batch.collector.emitted.len();
-            batch.collector.open_component(comp);
-            batch.account_from(start);
-            batch.flush(scope, false);
-            Ok::<(), anyhow::Error>(())
+            batch.absorb(scope, |collector| {
+                collector.open_component(comp);
+                Ok(())
+            })
         })?;
         // then the greens, nested
         let (w, h) = (grid.w, grid.h);
         let green = raster::component_set(w, h, |i| is_green(grid.classes[i]));
         green.for_each(keep, |comp| {
-            let start = batch.collector.emitted.len();
-            batch
-                .collector
-                .green_component(&mut grid, comp, (0, 0), None)?;
-            batch.account_from(start);
-            batch.flush(scope, false);
-            Ok::<(), anyhow::Error>(())
+            batch.absorb(scope, |collector| {
+                collector.green_component(&mut grid, comp, (0, 0), None)
+            })
         })?;
         drop(grid);
         Ok(batch.finish(scope))
@@ -782,6 +785,18 @@ impl<'scope, 'a: 'scope> PolygonBatch<'scope, 'a> {
             pool,
             pending: None,
         }
+    }
+
+    fn absorb(
+        &mut self,
+        scope: &'scope std::thread::Scope<'scope, '_>,
+        add: impl FnOnce(&mut Collector<'a>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let start = self.collector.emitted.len();
+        add(&mut self.collector)?;
+        self.account_from(start);
+        self.flush(scope, false);
+        Ok(())
     }
 
     fn account_from(&mut self, start: usize) {
