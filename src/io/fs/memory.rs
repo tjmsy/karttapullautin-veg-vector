@@ -11,6 +11,10 @@ use std::sync::{Arc, RwLock};
 ///
 /// This object is thread-safe and can be shared between threads. Uses [`Arc`] internally so it is
 /// cheap to clone.
+///
+/// Every path lives in one virtual root. A leading slash and a Windows drive or UNC prefix are
+/// discarded, so `C:\data\tile.laz` and `data\tile.laz` are the same file. A `..` that would climb
+/// above that root is an error.
 #[derive(Debug, Clone)]
 pub struct MemoryFileSystem {
     root: Arc<RwLock<Root>>,
@@ -97,18 +101,19 @@ impl Root {
         Ok(dir)
     }
 
-    /// Resolve a path to a canonical path (removing "..", "." and "/") containing only the direct path coponents.
+    /// Resolve a path to the directory names under the single virtual root.
+    ///
+    /// `.` is ignored. `..` pops one component and is an error above the root. A leading slash
+    /// ([`Component::RootDir`]) or a Windows prefix ([`Component::Prefix`]) restarts at the root,
+    /// so absolute and drive-qualified paths share the same tree as their relative tail.
     fn resolve_path(&self, path: &Path) -> Result<Vec<String>, io::Error> {
         let mut part: Vec<String> = Vec::new();
         for component in path.components() {
             match component {
                 Component::Normal(component) => {
-                    let name = component.to_string_lossy().to_string();
-
-                    part.push(name);
+                    part.push(component.to_string_lossy().into_owned());
                 }
                 Component::ParentDir => {
-                    // since this is the root directory, we cannot have paths like "../a", thus return an error
                     if part.pop().is_none() {
                         return Err(io::Error::new(
                             io::ErrorKind::NotFound,
@@ -117,14 +122,8 @@ impl Root {
                     }
                 }
                 Component::CurDir => {}
-                Component::RootDir => {
+                Component::RootDir | Component::Prefix(_) => {
                     part.clear();
-                }
-                Component::Prefix(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "path prefix not supported",
-                    ));
                 }
             }
         }
@@ -801,5 +800,39 @@ mod test {
 
         let read = fs.read_to_string(path2).unwrap();
         assert_eq!(read, content);
+    }
+
+    #[test]
+    fn absolute_and_relative_paths_share_the_single_root() {
+        let fs = MemoryFileSystem::new();
+        fs.create_dir_all("/folder").unwrap();
+        fs.create("/folder/file.txt")
+            .unwrap()
+            .write_all(b"x")
+            .unwrap();
+        assert_eq!(fs.read_to_string("folder/file.txt").unwrap(), "x");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_prefixes_resolve_to_the_relative_tail() {
+        let root = Root(Directory::default());
+        assert_eq!(
+            root.resolve_path(Path::new(r"C:\folder\file.txt"))
+                .unwrap(),
+            ["folder", "file.txt"]
+        );
+        assert_eq!(
+            root.resolve_path(Path::new(r"C:\folder\..\other")).unwrap(),
+            ["other"]
+        );
+
+        let fs = MemoryFileSystem::new();
+        fs.create_dir_all(r"D:\maps\in").unwrap();
+        fs.create(r"D:\maps\in\tile.txt")
+            .unwrap()
+            .write_all(b"xyz")
+            .unwrap();
+        assert_eq!(fs.read_to_string(r"maps\in\tile.txt").unwrap(), "xyz");
     }
 }
