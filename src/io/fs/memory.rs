@@ -35,27 +35,59 @@ impl MemoryFileSystem {
     }
 
     /// Load the contents of a file on the local file system into the memory file system.
+    ///
+    /// Parent directories of `to_internal` are created when they are missing.
     pub fn load_from_disk(
         &self,
         from_disk: impl AsRef<Path>,
         to_internal: impl AsRef<Path>,
     ) -> io::Result<()> {
-        let bytes = std::fs::read(from_disk)?;
+        let to_internal = to_internal.as_ref();
+        if let Some(parent) = to_internal.parent() {
+            self.create_dir_all(parent)?;
+        }
+        let mut reader = std::fs::File::open(from_disk)?;
         let mut writer = self.create(to_internal)?;
-        writer.write_all(&bytes)?;
+        io::copy(&mut reader, &mut writer)?;
         Ok(())
     }
-    /// Write the contents of a  file in the memory file system to the local file system.
+
+    /// Write a file, or a directory tree, from the memory file system to the local file system.
+    ///
+    /// Parent directories of `to_external` are created when they are missing.
     pub fn save_to_disk(
         &self,
         from_internal: impl AsRef<Path>,
         to_external: impl AsRef<Path>,
     ) -> io::Result<()> {
+        let from_internal = from_internal.as_ref();
+        let to_external = to_external.as_ref();
+        if self.is_dir(from_internal) {
+            std::fs::create_dir_all(to_external)?;
+            for child in self.list(from_internal)? {
+                let name = child.file_name().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "path has no file name")
+                })?;
+                self.save_to_disk(&child, to_external.join(name))?;
+            }
+            return Ok(());
+        }
+
+        if let Some(parent) = to_external.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
         let mut reader = self.open(from_internal)?;
         let mut writer = io::BufWriter::new(std::fs::File::create(to_external)?);
-        std::io::copy(&mut reader, &mut writer)?;
+        io::copy(&mut reader, &mut writer)?;
         writer.flush()?;
         Ok(())
+    }
+
+    fn is_dir(&self, path: &Path) -> bool {
+        let root = self.root.read().expect("root lock poisoned");
+        root.get_directory(path).is_ok()
     }
 }
 
@@ -922,8 +954,7 @@ mod test {
     fn windows_prefixes_resolve_to_the_relative_tail() {
         let root = Root(Directory::default());
         assert_eq!(
-            root.resolve_path(Path::new(r"C:\folder\file.txt"))
-                .unwrap(),
+            root.resolve_path(Path::new(r"C:\folder\file.txt")).unwrap(),
             ["folder", "file.txt"]
         );
         assert_eq!(
@@ -938,6 +969,49 @@ mod test {
             .write_all(b"xyz")
             .unwrap();
         assert_eq!(fs.read_to_string(r"maps\in\tile.txt").unwrap(), "xyz");
+    }
+
+    #[test]
+    fn save_to_disk_writes_a_directory_tree() {
+        let dir = std::env::temp_dir().join(format!("pullauta-memfs-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let fs = MemoryFileSystem::new();
+        fs.create_dir_all("tree/sub").unwrap();
+        fs.create("tree/sub/leaf.txt")
+            .unwrap()
+            .write_all(b"leaf")
+            .unwrap();
+        let tree = dir.join("tree");
+        fs.save_to_disk("tree", &tree).unwrap();
+        assert_eq!(
+            std::fs::read(tree.join("sub").join("leaf.txt")).unwrap(),
+            b"leaf"
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn load_and_save_round_trip_windows_absolute_paths() {
+        let dir = std::env::temp_dir().join(format!("pullauta-memfs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("tile.txt");
+        std::fs::write(&source, b"xyz").unwrap();
+
+        let fs = MemoryFileSystem::new();
+        let internal = Path::new(r"D:\maps\in\tile.txt");
+        fs.load_from_disk(&source, internal).unwrap();
+        assert_eq!(fs.read_to_string(internal).unwrap(), "xyz");
+
+        let saved = dir.join("nested").join("saved.txt");
+        fs.save_to_disk(internal, &saved).unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), b"xyz");
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(feature = "shapefile")]
