@@ -333,7 +333,7 @@ pub fn build(runs: &Path, out_dir: &Path, options: &BuildOptions) -> anyhow::Res
             &years,
             |tile| {
                 stats.overview_tiles += 1;
-                stats.overview_bytes += tile.bytes.len();
+                stats.overview_bytes += tile.raw_len;
             },
         )?;
         info!(
@@ -366,7 +366,7 @@ pub fn build(runs: &Path, out_dir: &Path, options: &BuildOptions) -> anyhow::Res
         &years,
         |tile| {
             stats.tiles += 1;
-            stats.tile_bytes += tile.bytes.len();
+            stats.tile_bytes += tile.raw_len;
             (min_x, min_y, max_x, max_y) = (
                 min_x.min(tile.x),
                 min_y.min(tile.y),
@@ -403,19 +403,24 @@ fn write_encoded_tiles(
     builder: &TileBuilder,
     zoom: u8,
     years: &rstar::RTree<tiler::TileRange<u16>>,
-    mut accept: impl FnMut(&tiler::EncodedTile),
+    mut accept: impl FnMut(&tiler::CompressedTile),
 ) -> anyhow::Result<tiler::LayerCounts> {
-    let encoded = tiler::encode_tiles(builder, zoom, options.tile_owner, options.threads, years)?;
-    let mut counts = tiler::LayerCounts::default();
-    for tile in &encoded {
-        for (total, count) in counts.0.iter_mut().zip(tile.counts.0) {
-            *total += count;
-        }
-        writer.write_tile(tile.id, &tile.bytes)?;
-        write_tile_file(out_dir, options, zoom, tile.x, tile.y, &tile.bytes)?;
-        accept(tile);
-    }
-    Ok(counts)
+    tiler::consume_encoded_tiles(
+        builder,
+        zoom,
+        options.tile_owner,
+        options.threads,
+        years,
+        options.tile_files,
+        |tile| {
+            writer.write_compressed_tile(tile.id, &tile.gzip)?;
+            if let Some(raw) = &tile.raw {
+                write_tile_file(out_dir, options, zoom, tile.x, tile.y, raw)?;
+            }
+            accept(&tile);
+            Ok(())
+        },
+    )
 }
 
 fn finish_archive(

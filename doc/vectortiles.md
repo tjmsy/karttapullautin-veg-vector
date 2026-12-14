@@ -61,7 +61,7 @@ The component index, masks of individual connected areas, and generated vector f
 
 For example, `--tile-owner 13/7274/3225 --grid-alignment 3` writes that z13 tile and its z14 children. Ownership restricts the output after polygon generation; each invocation still reads and polygonises all supplied sheets. Callers that split work are responsible for choosing surrounding context and validating seams.
 
-The tile writer lists the selected tiles in Hilbert order, encodes their MVT in parallel, and writes the archive in that same order. Feature references for one zoom stay allocated until that zoom's tiles are written.
+The tile writer walks the selected tiles in Hilbert order. It encodes and gzips each batch on the thread pool, writes that batch, and encodes the next batch while the write is in progress. Tile bytes do not depend on the thread count. References for tiles not yet written stay allocated until their batch is encoded.
 
 `map.pmtiles` is written to a temporary file in the output directory. The writer flushes and syncs the file before replacing the destination. Tile data is also spooled to a temporary file, so allow disk space for the spool, the archive being written, and any previous archive.
 `metadata.json` is published separately after the archive. Optional `tiles/z/x/y.pbf` files are written during processing. Use a fresh output directory per build when publishing these files as a set.

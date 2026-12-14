@@ -191,6 +191,15 @@ impl PmtilesWriter {
 
     /// Tiles must come in increasing tile id order (the archive is clustered). `data` is the MVT bytes, not compressed.
     pub fn write_tile(&mut self, tile_id: u64, data: &[u8]) -> std::io::Result<()> {
+        self.write_compressed_tile(tile_id, &gzip(data))
+    }
+
+    /// Same as [`write_tile`](Self::write_tile) when `compressed` is already `gzip(data)`.
+    pub fn write_compressed_tile(
+        &mut self,
+        tile_id: u64,
+        compressed: &[u8],
+    ) -> std::io::Result<()> {
         if self.last_id.is_some_and(|last| tile_id <= last) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -198,8 +207,7 @@ impl PmtilesWriter {
             ));
         }
         self.last_id = Some(tile_id);
-        let compressed = gzip(data);
-        self.tiles.write_all(&compressed)?;
+        self.tiles.write_all(compressed)?;
         self.entries.push(Entry {
             tile_id,
             offset: self.offset,

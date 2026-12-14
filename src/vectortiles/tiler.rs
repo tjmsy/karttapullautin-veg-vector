@@ -359,18 +359,14 @@ struct PendingTile {
     years: Option<(u16, u16)>,
 }
 
-/// Encode every visited tile. `threads` is the same pool size as polygon
-/// generation (0 = all cores). Results stay in visit order, so a later
-/// sequential write matches the single-thread archive.
-pub(super) fn encode_tiles(
-    builder: &TileBuilder,
+fn collect_pending(
+    features: &Features,
     zoom: u8,
     owner: Option<TileOwner>,
-    threads: usize,
     years: &rstar::RTree<TileRange<u16>>,
-) -> anyhow::Result<Vec<EncodedTile>> {
+) -> Vec<PendingTile> {
     let mut pending = Vec::new();
-    visit_tiles(builder.features, zoom, owner, |id, x, y, refs| {
+    visit_tiles(features, zoom, owner, |id, x, y, refs| {
         pending.push(PendingTile {
             id,
             x,
@@ -381,35 +377,141 @@ pub(super) fn encode_tiles(
         Ok::<(), std::convert::Infallible>(())
     })
     .unwrap();
+    pending
+}
+
+fn tile_pool(threads: usize) -> anyhow::Result<rayon::ThreadPool> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .map_err(|error| anyhow::anyhow!("tile thread pool: {error}"))
+}
+
+fn encode_raw(builder: &TileBuilder, tile: &PendingTile) -> Option<EncodedTile> {
+    let mut counts = LayerCounts::default();
+    let bytes = builder.build_with_years(tile.x, tile.y, &tile.refs, &mut counts, tile.years)?;
+    Some(EncodedTile {
+        id: tile.id,
+        x: tile.x,
+        y: tile.y,
+        bytes,
+        counts,
+    })
+}
+
+pub(super) struct CompressedTile {
+    pub id: u64,
+    pub x: u32,
+    pub y: u32,
+    /// Uncompressed MVT length. Statistics count this, not the gzip size.
+    pub raw_len: usize,
+    pub gzip: Vec<u8>,
+    /// Present when the caller also writes `z/x/y.pbf`.
+    pub raw: Option<Vec<u8>>,
+    pub counts: LayerCounts,
+}
+
+fn encode_compressed(
+    builder: &TileBuilder,
+    tile: &PendingTile,
+    keep_raw: bool,
+) -> Option<CompressedTile> {
+    let encoded = encode_raw(builder, tile)?;
+    let gzip = super::pmtiles::gzip(&encoded.bytes);
+    let raw_len = encoded.bytes.len();
+    Some(CompressedTile {
+        id: encoded.id,
+        x: encoded.x,
+        y: encoded.y,
+        raw_len,
+        gzip,
+        raw: keep_raw.then_some(encoded.bytes),
+        counts: encoded.counts,
+    })
+}
+
+/// Encode every visited tile. `threads` is the same pool size as polygon
+/// generation (0 = all cores). Results stay in visit order, so a later
+/// sequential write matches the single-thread archive.
+#[cfg(test)]
+pub(super) fn encode_tiles(
+    builder: &TileBuilder,
+    zoom: u8,
+    owner: Option<TileOwner>,
+    threads: usize,
+    years: &rstar::RTree<TileRange<u16>>,
+) -> anyhow::Result<Vec<EncodedTile>> {
+    let pending = collect_pending(builder.features, zoom, owner, years);
     if pending.is_empty() {
         return Ok(Vec::new());
     }
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .build()
-        .map_err(|error| anyhow::anyhow!("tile thread pool: {error}"))?;
+    let pool = tile_pool(threads)?;
     Ok(pool.install(|| {
         pending
             .par_iter()
-            .filter_map(|tile| {
-                let mut counts = LayerCounts::default();
-                let bytes = builder.build_with_years(
-                    tile.x,
-                    tile.y,
-                    &tile.refs,
-                    &mut counts,
-                    tile.years,
-                )?;
-                Some(EncodedTile {
-                    id: tile.id,
-                    x: tile.x,
-                    y: tile.y,
-                    bytes,
-                    counts,
-                })
-            })
+            .filter_map(|tile| encode_raw(builder, tile))
             .collect()
     }))
+}
+
+/// Encode and gzip tiles in visit order, a few batches ahead of `consume`.
+/// Gzip runs on the pool. The next batch is encoded while `consume` writes the current one,
+/// and only those batches of tile bytes are retained.
+pub(super) fn consume_encoded_tiles(
+    builder: &TileBuilder,
+    zoom: u8,
+    owner: Option<TileOwner>,
+    threads: usize,
+    years: &rstar::RTree<TileRange<u16>>,
+    keep_raw: bool,
+    mut consume: impl FnMut(CompressedTile) -> anyhow::Result<()>,
+) -> anyhow::Result<LayerCounts> {
+    let pending = collect_pending(builder.features, zoom, owner, years);
+    if pending.is_empty() {
+        return Ok(LayerCounts::default());
+    }
+    let pool = tile_pool(threads)?;
+    let width = pool.current_num_threads().max(1) * 2;
+    let mut counts = LayerCounts::default();
+    let encode_slice = |tiles: &[PendingTile]| -> Vec<CompressedTile> {
+        pool.install(|| {
+            tiles
+                .par_iter()
+                .filter_map(|tile| encode_compressed(builder, tile, keep_raw))
+                .collect()
+        })
+    };
+    let tiles: &[PendingTile] = &pending;
+    std::thread::scope(|scope| -> anyhow::Result<()> {
+        let first = width.min(tiles.len());
+        let mut start = first;
+        let mut job = scope.spawn(move || encode_slice(&tiles[..first]));
+        loop {
+            let encoded = job.join().expect("tile encoder thread");
+            let next = (start + width).min(tiles.len());
+            let next_job = if start < tiles.len() {
+                let (range_start, range_end, tiles) = (start, next, tiles);
+                Some(scope.spawn(move || encode_slice(&tiles[range_start..range_end])))
+            } else {
+                None
+            };
+            for tile in encoded {
+                for (total, count) in counts.0.iter_mut().zip(tile.counts.0) {
+                    *total += count;
+                }
+                consume(tile)?;
+            }
+            match next_job {
+                Some(next_job) => {
+                    job = next_job;
+                    start = next;
+                }
+                None => break,
+            }
+        }
+        Ok(())
+    })?;
+    Ok(counts)
 }
 
 /// The tiles that have anything in them, in tile ID order.
@@ -899,6 +1001,48 @@ mod tests {
                 assert_eq!(left.bytes, right.bytes);
                 assert_eq!(left.counts.0, right.counts.0);
             }
+        }
+    }
+
+    #[test]
+    fn compressed_batches_match_serial_tiles_and_drop_raw_bytes_when_unused() {
+        let zoom = 4;
+        let mut features = Features::default();
+        for i in 0..6u32 {
+            let tile = tile_rect(zoom, i, 1);
+            let size = tile_size(zoom);
+            features.vegetation.push(PolygonFeature {
+                polygon: Rect {
+                    minx: tile.minx + 10.0,
+                    miny: tile.miny + 10.0,
+                    maxx: tile.minx + size * 0.4,
+                    maxy: tile.miny + size * 0.4,
+                }
+                .polygon(),
+                props: Vec::new(),
+            });
+        }
+        let builder = TileBuilder {
+            features: &features,
+            zoom,
+            years: None,
+        };
+        let years = rstar::RTree::new();
+        let serial = encode_tiles(&builder, zoom, None, 1, &years).unwrap();
+        assert!(serial.len() > 2, "the fixture must cross a batch boundary");
+        let mut gzip_only = Vec::new();
+        consume_encoded_tiles(&builder, zoom, None, 1, &years, false, |tile| {
+            assert!(tile.raw.is_none());
+            gzip_only.push((tile.id, tile.raw_len, tile.gzip, tile.counts.0));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(gzip_only.len(), serial.len());
+        for (compressed, raw) in gzip_only.iter().zip(&serial) {
+            assert_eq!(compressed.0, raw.id);
+            assert_eq!(compressed.1, raw.bytes.len());
+            assert_eq!(compressed.2, crate::vectortiles::pmtiles::gzip(&raw.bytes));
+            assert_eq!(compressed.3, raw.counts.0);
         }
     }
 
