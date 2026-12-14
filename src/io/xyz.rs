@@ -98,13 +98,17 @@ impl<W: Write + Seek> Drop for XyzInternalWriter<W> {
     }
 }
 
+/// One megabyte of records per read. The buffer lives on the heap so a larger
+/// chunk does not sit on the stack.
+const READ_CHUNK_RECORDS: usize = (1024 * 1024) / size_of::<XyzRecord>();
+
 pub struct XyzInternalReader<R: Read> {
     inner: R,
     n_records: u64,
     records_read: u64,
     // for stats
     start: Option<Instant>,
-    buffer: [XyzRecord; 1024],
+    buffer: Vec<XyzRecord>,
 }
 
 impl<R: Read> XyzInternalReader<R> {
@@ -126,7 +130,7 @@ impl<R: Read> XyzInternalReader<R> {
             n_records,
             records_read: 0,
             start: None,
-            buffer: [XyzRecord::default(); 1024],
+            buffer: Vec::with_capacity(READ_CHUNK_RECORDS),
         })
     }
 
@@ -158,13 +162,16 @@ impl<R: Read> XyzInternalReader<R> {
 
         // read as many as we can fit in the buffer
         let records_left = self.n_records - self.records_read;
-        let records_to_read = (self.buffer.len() as u64).min(records_left);
+        let records_to_read = (READ_CHUNK_RECORDS as u64).min(records_left) as usize;
+        if self.buffer.len() < records_to_read {
+            self.buffer.resize(records_to_read, XyzRecord::default());
+        }
 
         // treat buffer as mutable slice of bytes
-        let records_buffer = &mut self.buffer[..records_to_read as usize];
+        let records_buffer = &mut self.buffer[..records_to_read];
         let buffer: &mut [u8] = bytemuck::cast_slice_mut(records_buffer);
         self.inner.read_exact(buffer)?;
-        self.records_read += records_to_read;
+        self.records_read += records_to_read as u64;
 
         // return reference to it
         Ok(Some(records_buffer))
@@ -209,5 +216,32 @@ mod test {
         assert_eq!(chunk[1], record);
         assert_eq!(chunk[2], record);
         assert_eq!(reader.next_chunk().unwrap(), None);
+    }
+
+    #[test]
+    fn reader_returns_a_partial_tail_after_a_full_chunk() {
+        let count = READ_CHUNK_RECORDS + 3;
+        let cursor = Cursor::new(Vec::new());
+        let mut writer = XyzInternalWriter::new(cursor);
+        let records: Vec<XyzRecord> = (0..count)
+            .map(|index| XyzRecord {
+                x: index as f64,
+                ..Default::default()
+            })
+            .collect();
+        writer.write_records(&records).unwrap();
+        let data = writer.finish().unwrap().into_inner();
+        let mut reader = XyzInternalReader::new(Cursor::new(data)).unwrap();
+        let mut seen = 0usize;
+        let mut chunks = 0usize;
+        while let Some(chunk) = reader.next_chunk().unwrap() {
+            chunks += 1;
+            for record in chunk {
+                assert_eq!(record.x, seen as f64);
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, count);
+        assert_eq!(chunks, 2);
     }
 }
