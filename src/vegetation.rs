@@ -53,14 +53,15 @@ pub fn watercells(
         }
     }
 
-    write_water_cells(fs, tmpfolder, cells)
+    write_water_cells(fs, tmpfolder, cells)?;
+    Ok(())
 }
 
 fn write_water_cells(
     fs: &impl FileSystem,
     tmpfolder: &Path,
     cells: FxHashMap<(i64, i64), (u32, u32)>,
-) -> Result<(), Box<dyn Error>> {
+) -> std::io::Result<()> {
     let mut wet: Vec<_> = cells.into_iter().filter(|(_, (w, _))| *w > 0).collect();
     wet.sort_unstable_by_key(|(cell, _)| *cell);
     let mut out = std::io::BufWriter::new(fs.create(tmpfolder.join("water.txt"))?);
@@ -72,7 +73,7 @@ fn write_water_cells(
 }
 
 pub fn makevege(
-    fs: &impl FileSystem,
+    fs: &(impl FileSystem + Sync),
     config: &Config,
     tmpfolder: &Path,
 ) -> Result<(), Box<dyn Error>> {
@@ -80,7 +81,7 @@ pub fn makevege(
 }
 
 pub(crate) fn makevege_with_water(
-    fs: &impl FileSystem,
+    fs: &(impl FileSystem + Sync),
     config: &Config,
     tmpfolder: &Path,
     heightmap: Option<&HeightMap>,
@@ -90,7 +91,7 @@ pub(crate) fn makevege_with_water(
 }
 
 pub(crate) fn makevege_reusing_points(
-    fs: &impl FileSystem,
+    fs: &(impl FileSystem + Sync),
     config: &Config,
     tmpfolder: &Path,
     heightmap: Option<&HeightMap>,
@@ -196,7 +197,7 @@ impl WaterCounts {
 }
 
 fn makevege_impl(
-    fs: &impl FileSystem,
+    fs: &(impl FileSystem + Sync),
     config: &Config,
     tmpfolder: &Path,
     collect_water: bool,
@@ -297,9 +298,8 @@ fn makevege_impl(
 
         i += 1;
     })?;
-    if let Some(cells) = water_cells {
-        write_water_cells(fs, tmpfolder, cells.into_cells())?;
-    }
+    // The second pass needs `top`, not the water file. Count cells here and write them while that pass runs.
+    let water_cells = water_cells.map(WaterCounts::into_cells);
     // rebind the variables to be non-mut for the rest of the function
     let (top, yhit, noyhit) = (top, yhit, noyhit);
 
@@ -320,80 +320,103 @@ fn makevege_impl(
     }
     let mut ug = Vec2D::new(w_block_step, h_block_step, UggItem::default()); // block / step
 
-    let mut i = 0;
-    visit_points(fs, &xyz_file_in, points, |r| {
-        if vegethin == 0 || ((i + 1) as u32).is_multiple_of(vegethin) {
-            let x: f64 = r.x;
-            let y: f64 = r.y;
-            let h: f64 = r.z as f64 - zoffset;
-            let r3 = r.classification;
-            let r4 = r.number_of_returns;
-            let r5 = r.return_number;
+    let mut scan_rest = || -> Result<(), Box<dyn Error>> {
+        let mut i = 0;
+        visit_points(fs, &xyz_file_in, points, |r| {
+            if vegethin == 0 || ((i + 1) as u32).is_multiple_of(vegethin) {
+                let x: f64 = r.x;
+                let y: f64 = r.y;
+                let h: f64 = r.z as f64 - zoffset;
+                let r3 = r.classification;
+                let r4 = r.number_of_returns;
+                let r5 = r.return_number;
 
-            if r5 == 1 {
+                if r5 == 1 {
+                    let xx = ((x - xmin) / block) as usize;
+                    let yy = ((y - ymin) / block) as usize;
+                    firsthit[(xx, yy)] += 1;
+                }
+
+                let thelele = hmap.interpolate(x, y);
+
+                let xx = ((x - xmin) / block / (step as f64)) as usize;
+                let yy = ((y - ymin) / block / (step as f64)) as usize;
+                let hh = h - thelele;
+                let ug_entry = &mut ug[(xx, yy)];
+                if hh <= 1.2 {
+                    if r3 == 2 {
+                        ug_entry.ugg += 1.0;
+                    } else if hh > 0.25 {
+                        ug_entry.ug += 1;
+                    } else {
+                        ug_entry.ugg += 1.0;
+                    }
+                } else {
+                    ug_entry.ugg += 0.05;
+                }
+
                 let xx = ((x - xmin) / block) as usize;
                 let yy = ((y - ymin) / block) as usize;
-                firsthit[(xx, yy)] += 1;
-            }
-
-            let thelele = hmap.interpolate(x, y);
-
-            let xx = ((x - xmin) / block / (step as f64)) as usize;
-            let yy = ((y - ymin) / block / (step as f64)) as usize;
-            let hh = h - thelele;
-            let ug_entry = &mut ug[(xx, yy)];
-            if hh <= 1.2 {
-                if r3 == 2 {
-                    ug_entry.ugg += 1.0;
-                } else if hh > 0.25 {
-                    ug_entry.ug += 1;
+                if r3 == 2 || greenground >= hh {
+                    if r4 == 1 && r5 == 1 {
+                        ghit[(xx, yy)] += firstandlastreturnasground;
+                    } else {
+                        ghit[(xx, yy)] += 1;
+                    }
                 } else {
-                    ug_entry.ugg += 1.0;
-                }
-            } else {
-                ug_entry.ugg += 0.05;
-            }
+                    let mut last = 1.0;
+                    if r4 == r5 {
+                        last = lastfactor;
+                        if hh < 5.0 {
+                            last = firstandlastfactor;
+                        }
+                    }
 
-            let xx = ((x - xmin) / block) as usize;
-            let yy = ((y - ymin) / block) as usize;
-            if r3 == 2 || greenground >= hh {
-                if r4 == 1 && r5 == 1 {
-                    ghit[(xx, yy)] += firstandlastreturnasground;
-                } else {
-                    ghit[(xx, yy)] += 1;
-                }
-            } else {
-                let mut last = 1.0;
-                if r4 == r5 {
-                    last = lastfactor;
-                    if hh < 5.0 {
-                        last = firstandlastfactor;
+                    // NOTE: the use of top here means that we cannot combine the two processing loops into one
+                    let top_val = top[(xx, yy)];
+                    for &Zone {
+                        low,
+                        high,
+                        roof,
+                        factor,
+                    } in config.zones.iter()
+                    {
+                        if hh >= low && hh < high && top_val - thelele < roof {
+                            greenhit[(xx, yy)] += (factor * last) as f32;
+                            break;
+                        }
+                    }
+
+                    if greenhigh < hh {
+                        highit[(xx, yy)] += 1;
                     }
                 }
-
-                // NOTE: the use of top here means that we cannot combine the two processing loops into one
-                let top_val = top[(xx, yy)];
-                for &Zone {
-                    low,
-                    high,
-                    roof,
-                    factor,
-                } in config.zones.iter()
-                {
-                    if hh >= low && hh < high && top_val - thelele < roof {
-                        greenhit[(xx, yy)] += (factor * last) as f32;
-                        break;
-                    }
-                }
-
-                if greenhigh < hh {
-                    highit[(xx, yy)] += 1;
-                }
             }
+
+            i += 1;
+        })?;
+        Ok(())
+    };
+    #[cfg(not(target_family = "wasm"))]
+    {
+        if let Some(cells) = water_cells {
+            std::thread::scope(|scope| -> Result<(), Box<dyn Error>> {
+                let job = scope.spawn(move || write_water_cells(fs, tmpfolder, cells));
+                let scanned = scan_rest();
+                job.join().expect("water cell write panicked")?;
+                scanned
+            })?;
+        } else {
+            scan_rest()?;
         }
-
-        i += 1;
-    })?;
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        scan_rest()?;
+        if let Some(cells) = water_cells {
+            write_water_cells(fs, tmpfolder, cells)?;
+        }
+    }
     // rebind the variables to be non-mut for the rest of the function
     let (firsthit, ug, ghit, greenhit, highit) = (firsthit, ug, ghit, greenhit, highit);
 
@@ -406,120 +429,139 @@ fn makevege_impl(
     // the image: the two differ by up to a block whenever the height is not a multiple of the block size.
     let extent_y = ymax - ymin;
 
-    // render yellow as multiple small squares
-    let mut imgye2 = PalettedImage::new(
-        img_width,
-        img_height,
-        PaletteColorEnum::BackgroundWhite.to_color(),
-    );
-    for x in 0..(w_3 - 2) {
-        for y in 0..(h_3 - 2) {
-            let mut ghit2 = 0;
-            let mut highhit2 = 0;
+    // Yellow squares and green shades touch different images. Rectangles of one
+    // image overlap, so each image stays on one thread.
+    let draw_yellow = || {
+        let mut imgye2 = PalettedImage::new(
+            img_width,
+            img_height,
+            PaletteColorEnum::BackgroundWhite.to_color(),
+        );
+        for x in 0..(w_3 - 2) {
+            for y in 0..(h_3 - 2) {
+                let mut ghit2 = 0;
+                let mut highhit2 = 0;
 
-            // sum in a 2x2 area
-            for i in x..x + 2 {
-                for j in y..y + 2 {
-                    ghit2 += yhit[(i, j)];
-                    highhit2 += noyhit[(i, j)];
-                }
-            }
-            if ghit2 as f64 / (highhit2 as f64 + ghit2 as f64 + RATIO_EPSILON) > yellowthreshold {
-                // the 2x2 cells cover the 6 m window [3x, 3x + 6) x [3y, 3y + 6): draw the square around its centre
-                imgye2.draw_filled_rect(
-                    Rect::at(
-                        x as i32 * 3 + 2,
-                        (extent_y - y as f64 * 3.0).round() as i32 - 4,
-                    )
-                    .of_size(3, 3),
-                    PaletteColorEnum::Yellow2.to_color(),
-                );
-            }
-        }
-    }
-
-    // compute global average firsthit
-    let aveg = {
-        let mut aveg = 0;
-        let mut avecount = 0;
-
-        for x in 0..w_block {
-            for y in 0..h_block {
-                if ghit[(x, y)] > 1 {
-                    aveg += firsthit[(x, y)];
-                    avecount += 1;
-                }
-            }
-        }
-        aveg as f64 / avecount as f64
-    };
-
-    let mut imggr1 = PalettedImage::new(
-        img_width,
-        img_height,
-        PaletteColorEnum::BackgroundWhite.to_color(),
-    );
-    for x in 0..w_block {
-        for y in 0..h_block {
-            let roof = top[(x, y)]
-                - xyz[(
-                    (x as f64 * block / size) as usize,
-                    (y as f64 * block / size) as usize,
-                )];
-
-            // find lowest firsthit in a 5x5 area
-            let mut firsthit2 = firsthit[(x, y)];
-            for i in x.saturating_sub(2)..(x + 3).min(w_block) {
-                for j in y.saturating_sub(2)..(y + 3).min(h_block) {
-                    let value = firsthit[(i, j)];
-                    if value < firsthit2 {
-                        firsthit2 = value;
+                // sum in a 2x2 area
+                for i in x..x + 2 {
+                    for j in y..y + 2 {
+                        ghit2 += yhit[(i, j)];
+                        highhit2 += noyhit[(i, j)];
                     }
                 }
-            }
-
-            let greenhit2 = greenhit[(x, y)] as f64;
-            let highit2 = highit[(x, y)];
-            let ghit2 = ghit[(x, y)];
-
-            let mut greenlimit = 9999.0;
-            for &(v0, v1, v2) in thresholds.iter() {
-                if roof >= v0 && roof < v1 {
-                    greenlimit = v2;
-                    break;
-                }
-            }
-
-            let thevalue = greenhit2 / (ghit2 as f64 + greenhit2 + 1.0)
-                * (1.0 - topweight
-                    + topweight * highit2 as f64
-                        / (ghit2 as f64 + greenhit2 + highit2 as f64 + 1.0))
-                * (1.0 - pointvolumefactor * firsthit2 as f64 / (aveg + 0.00001))
-                    .powf(pointvolumeexponent);
-            if thevalue > 0.0 {
-                let mut greenshade = 0;
-                for (i, &shade) in greenshades.iter().enumerate() {
-                    if thevalue > greenlimit * shade {
-                        greenshade = i + 1;
-                    }
-                }
-                if greenshade > 0 {
-                    // cell (x, y) holds the points of [x, x + 1) x [y, y + 1) blocks: draw it there
-                    imggr1.draw_filled_rect(
+                if ghit2 as f64 / (highhit2 as f64 + ghit2 as f64 + RATIO_EPSILON) > yellowthreshold
+                {
+                    // the 2x2 cells cover the 6 m window [3x, 3x + 6) x [3y, 3y + 6): draw the square around its centre
+                    imgye2.draw_filled_rect(
                         Rect::at(
-                            (x as f64 * block).floor() as i32 - addition,
-                            (extent_y - (y + 1) as f64 * block).round() as i32 - addition,
+                            x as i32 * 3 + 2,
+                            (extent_y - y as f64 * 3.0).round() as i32 - 4,
                         )
-                        .of_size(
-                            (block as i32 + addition) as u32,
-                            (block as i32 + addition) as u32,
-                        ),
-                        PaletteColorEnum::GreenShade(greenshade as u8 - 1).to_color(),
+                        .of_size(3, 3),
+                        PaletteColorEnum::Yellow2.to_color(),
                     );
                 }
             }
         }
-    }
+        imgye2
+    };
+
+    let draw_greens = || {
+        // compute global average firsthit
+        let aveg = {
+            let mut aveg = 0;
+            let mut avecount = 0;
+
+            for x in 0..w_block {
+                for y in 0..h_block {
+                    if ghit[(x, y)] > 1 {
+                        aveg += firsthit[(x, y)];
+                        avecount += 1;
+                    }
+                }
+            }
+            aveg as f64 / avecount as f64
+        };
+
+        let mut imggr1 = PalettedImage::new(
+            img_width,
+            img_height,
+            PaletteColorEnum::BackgroundWhite.to_color(),
+        );
+        for x in 0..w_block {
+            for y in 0..h_block {
+                let roof = top[(x, y)]
+                    - xyz[(
+                        (x as f64 * block / size) as usize,
+                        (y as f64 * block / size) as usize,
+                    )];
+
+                // find lowest firsthit in a 5x5 area
+                let mut firsthit2 = firsthit[(x, y)];
+                for i in x.saturating_sub(2)..(x + 3).min(w_block) {
+                    for j in y.saturating_sub(2)..(y + 3).min(h_block) {
+                        let value = firsthit[(i, j)];
+                        if value < firsthit2 {
+                            firsthit2 = value;
+                        }
+                    }
+                }
+
+                let greenhit2 = greenhit[(x, y)] as f64;
+                let highit2 = highit[(x, y)];
+                let ghit2 = ghit[(x, y)];
+
+                let mut greenlimit = 9999.0;
+                for &(v0, v1, v2) in thresholds.iter() {
+                    if roof >= v0 && roof < v1 {
+                        greenlimit = v2;
+                        break;
+                    }
+                }
+
+                let thevalue = greenhit2 / (ghit2 as f64 + greenhit2 + 1.0)
+                    * (1.0 - topweight
+                        + topweight * highit2 as f64
+                            / (ghit2 as f64 + greenhit2 + highit2 as f64 + 1.0))
+                    * (1.0 - pointvolumefactor * firsthit2 as f64 / (aveg + 0.00001))
+                        .powf(pointvolumeexponent);
+                if thevalue > 0.0 {
+                    let mut greenshade = 0;
+                    for (i, &shade) in greenshades.iter().enumerate() {
+                        if thevalue > greenlimit * shade {
+                            greenshade = i + 1;
+                        }
+                    }
+                    if greenshade > 0 {
+                        // cell (x, y) holds the points of [x, x + 1) x [y, y + 1) blocks: draw it there
+                        imggr1.draw_filled_rect(
+                            Rect::at(
+                                (x as f64 * block).floor() as i32 - addition,
+                                (extent_y - (y + 1) as f64 * block).round() as i32 - addition,
+                            )
+                            .of_size(
+                                (block as i32 + addition) as u32,
+                                (block as i32 + addition) as u32,
+                            ),
+                            PaletteColorEnum::GreenShade(greenshade as u8 - 1).to_color(),
+                        );
+                    }
+                }
+            }
+        }
+        imggr1
+    };
+    #[cfg(not(target_family = "wasm"))]
+    let (imgye2, imggr1) = std::thread::scope(|scope| {
+        let yellow = scope.spawn(draw_yellow);
+        let greens = draw_greens();
+        (
+            yellow.join().expect("yellow vegetation render panicked"),
+            greens,
+        )
+    });
+    #[cfg(target_family = "wasm")]
+    let (imgye2, imggr1) = (draw_yellow(), draw_greens());
 
     // drop all used resources to free memory early
     drop((top, firsthit, ghit, greenhit, highit, yhit, noyhit));
@@ -529,43 +571,60 @@ fn makevege_impl(
     let med2 = config.med2;
     let medyellow = config.medyellow;
 
-    if med > 1 {
-        imggr1 = imggr1.median_filter(med / 2, med / 2);
-    }
-    if med2 > 1 {
-        imggr1 = imggr1.median_filter(med2 / 2, med2 / 2);
-    }
-    if proceed_yellows {
+    // The histogram inside one median filter is sequential. The two images are not.
+    let filter_greens = |mut image: PalettedImage| {
         if med > 1 {
-            imgye2 = imgye2.median_filter(med / 2, med / 2);
+            image = image.median_filter(med / 2, med / 2);
         }
         if med2 > 1 {
-            imgye2 = imgye2.median_filter(med2 / 2, med2 / 2);
+            image = image.median_filter(med2 / 2, med2 / 2);
         }
-    } else if medyellow > 1 {
-        imgye2 = imgye2.median_filter(medyellow / 2, medyellow / 2);
-    }
+        image
+    };
+    let filter_yellow = |mut image: PalettedImage| {
+        if proceed_yellows {
+            if med > 1 {
+                image = image.median_filter(med / 2, med / 2);
+            }
+            if med2 > 1 {
+                image = image.median_filter(med2 / 2, med2 / 2);
+            }
+        } else if medyellow > 1 {
+            image = image.median_filter(medyellow / 2, medyellow / 2);
+        }
+        image
+    };
+    #[cfg(not(target_family = "wasm"))]
+    let (mut imggr1, imgye2) = std::thread::scope(|scope| {
+        let greens = scope.spawn(move || filter_greens(imggr1));
+        let yellow = filter_yellow(imgye2);
+        (greens.join().expect("green median filter panicked"), yellow)
+    });
+    #[cfg(target_family = "wasm")]
+    let (mut imggr1, imgye2) = (filter_greens(imggr1), filter_yellow(imgye2));
 
     let vegetation_tiles_only =
         config.vegeonly && config.vector_output && !config.savetempfiles && !vege_bitmode;
     if !vegetation_tiles_only {
-        imgye2
-            .write_to(
-                &mut fs
-                    .create(tmpfolder.join("yellow.png"))
-                    .expect("error saving png"),
-                &palette,
-            )
-            .expect("could not save output png");
-
-        imggr1
-            .write_to(
-                &mut fs
-                    .create(tmpfolder.join("greens.png"))
-                    .expect("error saving png"),
-                &palette,
-            )
-            .expect("could not save output png");
+        let save_png = |image: &PalettedImage, name: &str| {
+            image
+                .write_to(
+                    &mut fs.create(tmpfolder.join(name)).expect("error saving png"),
+                    &palette,
+                )
+                .expect("could not save output png");
+        };
+        #[cfg(not(target_family = "wasm"))]
+        std::thread::scope(|scope| {
+            let yellow = scope.spawn(|| save_png(&imgye2, "yellow.png"));
+            save_png(&imggr1, "greens.png");
+            yellow.join().expect("yellow png write panicked");
+        });
+        #[cfg(target_family = "wasm")]
+        {
+            save_png(&imgye2, "yellow.png");
+            save_png(&imggr1, "greens.png");
+        }
     }
 
     if vege_bitmode {
@@ -815,6 +874,7 @@ fn makevege_impl(
         }
         x += bf32 * step;
     }
+    drop(ug);
     imgug
         .write_to(
             &mut fs
@@ -823,8 +883,10 @@ fn makevege_impl(
             &palette,
         )
         .expect("could not save output png");
+    drop(imgug);
 
     let img_ug_bit_b = median_filter(&img_ug_bit, (bf32 * step) as u32, (bf32 * step) as u32);
+    drop(img_ug_bit);
 
     img_ug_bit_b
         .write_to(
