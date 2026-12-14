@@ -185,17 +185,17 @@ pub fn dotknolls(
 
     let scalefactor = config.scalefactor;
 
-    let heightmap_in = tmpfolder.join("xyz_knolls.hmap");
-    let hmap = HeightMap::from_bytes(&mut fs.open(heightmap_in)?)?;
+    // Dot knolls use the map origin and cell size. The elevations are not read.
+    let layout = HeightMap::read_layout(&mut fs.open(tmpfolder.join("xyz_knolls.hmap"))?)?;
 
     // in world coordinates
-    let xstart = hmap.xoffset;
-    let ystart = hmap.yoffset;
+    let xstart = layout.xoffset;
+    let ystart = layout.yoffset;
 
     // in grid coordinates
-    let xmax = (hmap.grid.width() - 1) as f64;
-    let ymax = (hmap.grid.height() - 1) as f64;
-    let size = hmap.scale;
+    let xmax = (layout.width - 1) as f64;
+    let ymax = (layout.height - 1) as f64;
+    let size = layout.scale;
 
     let mut im = GrayImage::from_pixel(
         (xmax * size / scalefactor) as u32,

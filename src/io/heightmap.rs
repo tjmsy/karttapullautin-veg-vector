@@ -2,6 +2,16 @@ use crate::vec2d::Vec2D;
 
 use super::{bytes::FromToBytes, fs::FileSystem};
 
+/// Origin, scale and size of a heightmap, without its elevation grid.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeightMapLayout {
+    pub xoffset: f64,
+    pub yoffset: f64,
+    pub scale: f64,
+    pub width: usize,
+    pub height: usize,
+}
+
 /// Simple container of a rectangular heightmap
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeightMap {
@@ -47,6 +57,17 @@ impl HeightMap {
 }
 
 impl HeightMap {
+    /// Read the origin, scale and dimensions, leaving the elevation grid unread.
+    pub fn read_layout<R: std::io::Read>(reader: &mut R) -> std::io::Result<HeightMapLayout> {
+        Ok(HeightMapLayout {
+            xoffset: f64::from_bytes(reader)?,
+            yoffset: f64::from_bytes(reader)?,
+            scale: f64::from_bytes(reader)?,
+            width: usize::from_bytes(reader)?,
+            height: usize::from_bytes(reader)?,
+        })
+    }
+
     /// Helper for easily reading a HeightMap from a file
     pub fn from_file<P: AsRef<std::path::Path>>(
         fs: &impl FileSystem,
@@ -111,6 +132,12 @@ mod test {
 
         let mut bytes = Vec::new();
         heightmap.to_bytes(&mut bytes).unwrap();
+        let layout = super::HeightMap::read_layout(&mut bytes.as_slice()).unwrap();
+        assert_eq!(layout.xoffset, heightmap.xoffset);
+        assert_eq!(layout.yoffset, heightmap.yoffset);
+        assert_eq!(layout.scale, heightmap.scale);
+        assert_eq!(layout.width, heightmap.grid.width());
+        assert_eq!(layout.height, heightmap.grid.height());
         let heightmap2 = super::HeightMap::from_bytes(&mut bytes.as_slice()).unwrap();
 
         assert_eq!(heightmap, heightmap2);
