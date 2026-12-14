@@ -83,16 +83,14 @@ impl MemoryFileSystem {
             let destination = directories[next].1.clone();
             next += 1;
             std::fs::create_dir_all(&destination)?;
-            for child in self.list(&source)? {
-                let name = child.file_name().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "path has no file name")
-                })?;
-                let child_destination = destination.join(name);
-                if self.is_dir(&child) {
-                    directories.push((child, child_destination));
-                } else {
-                    files.push((child, child_destination));
-                }
+            // One snapshot: classifying each name with a later is_dir() would lock again and
+            // could disagree if another thread creates or removes that name in between.
+            let (child_directories, child_files) = self.entries(&source)?;
+            for name in child_directories {
+                directories.push((source.join(&name), destination.join(&name)));
+            }
+            for name in child_files {
+                files.push((source.join(&name), destination.join(name)));
             }
         }
 
@@ -115,6 +113,19 @@ impl MemoryFileSystem {
     fn is_dir(&self, path: &Path) -> bool {
         let root = self.root.read().expect("root lock poisoned");
         root.get_directory(path).is_ok()
+    }
+
+    /// Directory names and file names directly inside `path`.
+    ///
+    /// The names are copied out so the tree lock is not held while callers join paths or write
+    /// the files.
+    fn entries(&self, path: &Path) -> io::Result<(Vec<String>, Vec<String>)> {
+        let root = self.root.read().expect("root lock poisoned");
+        let dir = root.get_directory(path)?;
+        Ok((
+            dir.subdirs.keys().cloned().collect(),
+            dir.files.keys().cloned().collect(),
+        ))
     }
 
     /// Clone the shared bytes and drop the tree lock before the caller reads them.
@@ -382,17 +393,10 @@ impl FileSystem for MemoryFileSystem {
 
     fn list(&self, path: impl AsRef<Path>) -> Result<Vec<PathBuf>, io::Error> {
         let path = path.as_ref();
-        // Copy the names, then build the paths after releasing the tree lock. Joining paths
-        // allocates, and a writer blocked on this lock cannot start the next file.
-        let (parent, names) = {
-            let root = self.root.read().expect("root lock poisoned");
-            let dir = root.get_directory(path)?;
-            let mut names = Vec::with_capacity(dir.subdirs.len() + dir.files.len());
-            names.extend(dir.subdirs.keys().cloned());
-            names.extend(dir.files.keys().cloned());
-            (path.to_path_buf(), names)
-        };
-        Ok(names.into_iter().map(|name| parent.join(name)).collect())
+        let (directories, files) = self.entries(path)?;
+        let mut names = directories;
+        names.extend(files);
+        Ok(names.into_iter().map(|name| path.join(name)).collect())
     }
 
     fn exists(&self, path: impl AsRef<Path>) -> bool {
