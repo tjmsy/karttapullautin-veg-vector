@@ -684,7 +684,7 @@ pub fn block_mode(
 /// Vote blocks directly into `out`. `out.len()` is `(width / block) * row_count`.
 fn block_mode_into(classes: &[u8], width: usize, block: usize, out: &mut [u8]) {
     let wc = width / block;
-    assert!(wc > 0 && out.len() % wc == 0);
+    assert!(wc > 0 && out.len().is_multiple_of(wc));
     let hc = out.len() / wc;
     let mut counts = [0usize; 256];
     let mut present = [0u8; 256];
