@@ -637,9 +637,6 @@ fn polygon_to_mvt(polygon: &Polygon<f64>, tile: &Rect, size: f64) -> Option<mvt:
     Some(mvt::Geometry::Polygon(rings))
 }
 
-/// The first and last scan year of the data of each tile, by tile
-pub type TileYears = std::collections::HashMap<(u32, u32), (u16, u16)>;
-
 pub(super) fn scan_years_at(
     years: &rstar::RTree<TileRange<u16>>,
     x: u32,
@@ -659,8 +656,6 @@ pub(super) fn scan_years_at(
 pub struct TileBuilder<'a> {
     pub features: &'a Features,
     pub zoom: u8,
-    /// the first and last scan year of the data of each tile (`mvt::scan_years_layer`), None = not told
-    pub years: Option<&'a TileYears>,
 }
 
 /// How many features each layer of the encoded tiles got
@@ -676,8 +671,7 @@ impl TileBuilder<'_> {
         refs: &TileRefs,
         counts: &mut LayerCounts,
     ) -> Option<Vec<u8>> {
-        let years = self.years.and_then(|years| years.get(&(tx, ty))).copied();
-        self.build_with_years(tx, ty, refs, counts, years)
+        self.build_with_years(tx, ty, refs, counts, None)
     }
 
     pub(super) fn build_with_years(
@@ -914,7 +908,6 @@ mod tests {
         let builder = TileBuilder {
             features: &features,
             zoom: z,
-            years: None,
         };
         assert!(
             builder
@@ -986,7 +979,6 @@ mod tests {
         let builder = TileBuilder {
             features: &features,
             zoom,
-            years: None,
         };
         let years = rstar::RTree::new();
         let serial = encode_tiles(&builder, zoom, None, 1, &years).unwrap();
@@ -1025,7 +1017,6 @@ mod tests {
         let builder = TileBuilder {
             features: &features,
             zoom,
-            years: None,
         };
         let years = rstar::RTree::new();
         let serial = encode_tiles(&builder, zoom, None, 1, &years).unwrap();

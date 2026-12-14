@@ -322,7 +322,6 @@ pub fn build(runs: &Path, out_dir: &Path, options: &BuildOptions) -> anyhow::Res
         let builder = TileBuilder {
             features: lighter,
             zoom: *z,
-            years: None,
         };
         let counts = write_encoded_tiles(
             &mut writer,
@@ -355,7 +354,6 @@ pub fn build(runs: &Path, out_dir: &Path, options: &BuildOptions) -> anyhow::Res
     let builder = TileBuilder {
         features: &features,
         zoom: options.zoom,
-        years: None,
     };
     let counts = write_encoded_tiles(
         &mut writer,
