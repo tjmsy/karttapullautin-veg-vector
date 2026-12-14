@@ -758,22 +758,18 @@ fn main() {
         if config.experimental_use_in_memory_fs {
             let fs = MemoryFileSystem::new();
 
+            let input = memory_input_path(&command);
             debug!("Copying input file into memory fs: {command}");
             cli_result(
                 "process tile",
-                fs.load_from_disk(Path::new(&command), Path::new("input.laz")),
+                fs.load_from_disk(Path::new(&command), &input),
             );
             debug!("Done");
 
             cli_result(
                 "process tile",
                 pullauta::process::process_tile(
-                    &fs,
-                    &config,
-                    &thread,
-                    &tmpfolder,
-                    Path::new("input.laz"),
-                    norender,
+                    &fs, &config, &thread, &tmpfolder, &input, norender,
                 ),
             );
             cli_result("process tile", save_memory_tile(&fs, &thread, &tmpfolder));
@@ -791,6 +787,26 @@ fn main() {
             );
         }
     }
+}
+
+/// The stored name has to keep the suffix `process_tile` uses to choose a reader.
+/// `.xyz.bin` is two suffixes; `Path::extension` would leave only `.bin`.
+fn memory_input_path(command: &str) -> PathBuf {
+    let name = Path::new(command)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("input.laz")
+        .to_lowercase();
+    let suffix = if name.ends_with(".xyz.bin") {
+        ".xyz.bin"
+    } else if name.ends_with(".las") {
+        ".las"
+    } else if name.ends_with(".xyz") {
+        ".xyz"
+    } else {
+        ".laz"
+    };
+    PathBuf::from(format!("input{suffix}"))
 }
 
 fn load_batch_into_memory(fs: &MemoryFileSystem, config: &Config) -> std::io::Result<()> {
@@ -873,8 +889,24 @@ fn cli_error(command: &str, error: impl std::fmt::Display) -> ! {
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::{
-        parse_crop_bounds, parse_render_args, parse_scale, parse_vectortile_args, uses_raw_dxf,
+        memory_input_path, parse_crop_bounds, parse_render_args, parse_scale,
+        parse_vectortile_args, uses_raw_dxf,
     };
+    use std::path::Path;
+
+    #[test]
+    fn memory_input_keeps_the_reader_suffix() {
+        assert_eq!(
+            memory_input_path(r"C:\data\tile.LAS"),
+            Path::new("input.las")
+        );
+        assert_eq!(memory_input_path("sheet.xyz"), Path::new("input.xyz"));
+        assert_eq!(
+            memory_input_path("cloud.xyz.bin"),
+            Path::new("input.xyz.bin")
+        );
+        assert_eq!(memory_input_path("sheet.laz"), Path::new("input.laz"));
+    }
 
     #[test]
     fn crop_arguments_require_finite_ordered_bounds() {
