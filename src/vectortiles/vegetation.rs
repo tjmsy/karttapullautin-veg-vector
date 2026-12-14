@@ -66,6 +66,9 @@ struct Emitted {
 
 /// The most vertices a parent polygon may have for its children to be clipped to it
 const CLIP_MAX_PARENT_VERTICES: usize = 4000;
+/// Flush traced areas before their masks and smoothed rings are both retained for the whole mosaic.
+const MASK_BATCH_BYTES: usize = 64 * 1024 * 1024;
+const MAX_BATCH_POLYGONS: usize = 4096;
 
 /// True when every cell within `margin` cells of the child's mask is in the parent's mask: the smoothed child is then too far from the
 /// parent's edge to cross it (smoothing moves an outline by a few metres), so it does not have to be clipped to the parent. The child's
@@ -452,16 +455,9 @@ pub(super) fn polygons_from_cached_strips(
         top: None,
         data: Vec::new(),
     };
-    let mut collector = Collector {
-        params,
-        emitted: Vec::new(),
-    };
     let mut mask = vec![false; w];
     let pool = polygon_pool(threads)?;
-    let mut features = Vec::new();
-    let mut mask_bytes = 0usize;
-    const MASK_BATCH_BYTES: usize = 64 * 1024 * 1024;
-    const MAX_BATCH_POLYGONS: usize = 4096;
+    let mut batch = PolygonBatch::new(origin, params, projection, &pool);
     for (select, green) in [(is_open as fn(u8) -> bool, false), (is_green, true)] {
         let mut index = super::components::ComponentIndex::new(w);
         for y in 0..h {
@@ -471,39 +467,23 @@ pub(super) fn polygons_from_cached_strips(
             index.push_row(&mask);
         }
         for component in index.into_components(|cells| !too_small(params, cells)) {
-            let start = collector.emitted.len();
+            let start = batch.collector.emitted.len();
             if green {
-                collector.green_component(&mut source, component, (0, 0), None)?;
+                batch
+                    .collector
+                    .green_component(&mut source, component, (0, 0), None)?;
             } else {
-                collector.open_component(component);
+                batch.collector.open_component(component);
             }
-            for area in &collector.emitted[start..] {
-                mask_bytes = mask_bytes.saturating_add(area.mask.mask.bytes());
-            }
+            batch.account_from(start);
             // Flush between roots so nested areas and their parents stay
-            // together, in the same draw order as the unbatched path.
-            if mask_bytes >= MASK_BATCH_BYTES || collector.emitted.len() >= MAX_BATCH_POLYGONS {
-                features.extend(render_polygons(
-                    &collector.emitted,
-                    origin,
-                    params,
-                    projection,
-                    &pool,
-                ));
-                collector.emitted.clear();
-                mask_bytes = 0;
-            }
+            // together, in the same draw order as one unbatched pass.
+            batch.flush(false);
         }
     }
     drop(source);
-    features.extend(render_polygons(
-        &collector.emitted,
-        origin,
-        params,
-        projection,
-        &pool,
-    ));
-    Ok(features)
+    batch.flush(true);
+    Ok(batch.features)
 }
 
 fn is_open(class: u8) -> bool {
@@ -654,32 +634,93 @@ fn polygons_from_grid(
     projection: &Projection,
     threads: usize,
 ) -> anyhow::Result<Vec<PolygonFeature>> {
-    let mut collector = Collector {
-        params,
-        emitted: Vec::new(),
-    };
+    let pool = polygon_pool(threads)?;
+    let mut batch = PolygonBatch::new(origin, params, projection, &pool);
+    let keep = |cells| !too_small(params, cells);
 
-    // open land first, no nesting
-    for comp in raster::label_cells(grid.w, grid.h, |i| grid.classes[i] == OPEN) {
-        if collector.too_small(comp.cells) {
-            continue;
-        }
-        collector.open_component(comp);
-    }
+    // open land first, no nesting. Masks are built one component at a time.
+    let open = raster::component_set(grid.w, grid.h, |i| grid.classes[i] == OPEN);
+    open.for_each(keep, |comp| {
+        let start = batch.collector.emitted.len();
+        batch.collector.open_component(comp);
+        batch.account_from(start);
+        batch.flush(false);
+        Ok::<(), anyhow::Error>(())
+    })?;
     // then the greens, nested
     let (w, h) = (grid.w, grid.h);
-    for comp in raster::label_cells(w, h, |i| is_green(grid.classes[i])) {
-        collector.green_component(&mut grid, comp, (0, 0), None)?;
-    }
+    let green = raster::component_set(w, h, |i| is_green(grid.classes[i]));
+    green.for_each(keep, |comp| {
+        let start = batch.collector.emitted.len();
+        batch
+            .collector
+            .green_component(&mut grid, comp, (0, 0), None)?;
+        batch.account_from(start);
+        batch.flush(false);
+        Ok::<(), anyhow::Error>(())
+    })?;
     drop(grid);
-    let pool = polygon_pool(threads)?;
-    Ok(render_polygons(
-        &collector.emitted,
-        origin,
-        params,
-        projection,
-        &pool,
-    ))
+    batch.flush(true);
+    Ok(batch.features)
+}
+
+struct PolygonBatch<'a> {
+    collector: Collector<'a>,
+    features: Vec<PolygonFeature>,
+    mask_bytes: usize,
+    origin: (i64, i64),
+    params: &'a Params,
+    projection: &'a Projection,
+    pool: &'a rayon::ThreadPool,
+}
+
+impl<'a> PolygonBatch<'a> {
+    fn new(
+        origin: (i64, i64),
+        params: &'a Params,
+        projection: &'a Projection,
+        pool: &'a rayon::ThreadPool,
+    ) -> Self {
+        Self {
+            collector: Collector {
+                params,
+                emitted: Vec::new(),
+            },
+            features: Vec::new(),
+            mask_bytes: 0,
+            origin,
+            params,
+            projection,
+            pool,
+        }
+    }
+
+    fn account_from(&mut self, start: usize) {
+        for area in &self.collector.emitted[start..] {
+            self.mask_bytes = self.mask_bytes.saturating_add(area.mask.mask.bytes());
+        }
+    }
+
+    fn flush(&mut self, force: bool) {
+        if self.collector.emitted.is_empty() {
+            return;
+        }
+        if !force
+            && self.mask_bytes < MASK_BATCH_BYTES
+            && self.collector.emitted.len() < MAX_BATCH_POLYGONS
+        {
+            return;
+        }
+        self.features.extend(render_polygons(
+            &mut self.collector.emitted,
+            self.origin,
+            self.params,
+            self.projection,
+            self.pool,
+        ));
+        self.collector.emitted.clear();
+        self.mask_bytes = 0;
+    }
 }
 
 fn polygon_pool(threads: usize) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
@@ -687,7 +728,7 @@ fn polygon_pool(threads: usize) -> Result<rayon::ThreadPool, rayon::ThreadPoolBu
 }
 
 fn render_polygons(
-    emitted: &[Emitted],
+    emitted: &mut [Emitted],
     origin: (i64, i64),
     params: &Params,
     projection: &Projection,
@@ -782,11 +823,16 @@ fn render_polygons(
             }
         }
 
-        // 3. simplify and project
-        let per_area: Vec<Vec<PolygonFeature>> = emitted
+        // Tracing and parent tests are done. Drop the rasters before simplification allocates rings.
+        for area in emitted.iter_mut() {
+            area.mask.mask = raster::CellMask::default();
+        }
+
+        // 3. simplify and project. Consuming the smoothed polygons avoids keeping them beside the output.
+        emitted
             .par_iter()
-            .zip(smoothed.par_iter())
-            .map(|(e, geometry)| {
+            .zip(smoothed.into_par_iter())
+            .flat_map(|(e, geometry)| {
                 let props: Props = match e.label {
                     Label::Open => vec![
                         ("kind", Value::Str("open".into())),
@@ -824,8 +870,7 @@ fn render_polygons(
                 }
                 features
             })
-            .collect();
-        per_area.into_iter().flatten().collect::<Vec<_>>()
+            .collect::<Vec<_>>()
     });
     if log::log_enabled!(log::Level::Debug) {
         let mut emitted_by_label = std::collections::BTreeMap::new();
