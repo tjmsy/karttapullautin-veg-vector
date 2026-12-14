@@ -70,6 +70,108 @@ impl PointBounds {
     }
 }
 
+/// Keep a point cloud for a later pass only when the copy stays within 512 MB.
+pub(crate) fn reusable_point_capacity(count: u64) -> Option<usize> {
+    const MAX_BYTES: u64 = 512 * 1024 * 1024;
+    let bytes = count.saturating_mul(size_of::<XyzRecord>() as u64);
+    if bytes == 0 || bytes > MAX_BYTES || count > usize::MAX as u64 {
+        None
+    } else {
+        Some(count as usize)
+    }
+}
+
+/// Ground and water averages for one heightmap cell size.
+struct GroundAccumulator {
+    avg_alt: Vec2D<f64>,
+    counts: Vec<u32>,
+    xmin: f64,
+    ymin: f64,
+    scale: f64,
+    grid_height: usize,
+}
+
+impl GroundAccumulator {
+    fn new(scale: f64, xmin: f64, xmax: f64, ymin: f64, ymax: f64) -> Result<Self, Box<dyn Error>> {
+        let xmin = (xmin / scale).floor() * scale;
+        let ymin = (ymin / scale).floor() * scale;
+        let xmax = (xmax / scale).ceil() * scale;
+        let ymax = (ymax / scale).ceil() * scale;
+        if !(xmin.is_finite() && ymin.is_finite() && xmax.is_finite() && ymax.is_finite()) {
+            return Err(
+                anyhow::anyhow!("heightmap bounds exceed the supported coordinate range").into(),
+            );
+        }
+
+        let dimension = |min: f64, max: f64| -> anyhow::Result<usize> {
+            let cells = (max - min) / scale;
+            anyhow::ensure!(
+                cells.is_finite() && cells >= 0.0 && cells < usize::MAX as f64,
+                "heightmap dimensions exceed the supported range"
+            );
+            (cells as usize)
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("heightmap dimensions overflow"))
+        };
+        let w = dimension(xmin, xmax)?;
+        let grid_height = dimension(ymin, ymax)?;
+        let cells = w
+            .checked_mul(grid_height)
+            .ok_or_else(|| anyhow::anyhow!("heightmap dimensions overflow"))?;
+
+        let avg_alt = Vec2D::try_new(w, grid_height, 0.0)?;
+        let mut counts = Vec::<u32>::new();
+        counts
+            .try_reserve_exact(cells)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        counts.resize(cells, 0);
+        Ok(Self {
+            avg_alt,
+            counts,
+            xmin,
+            ymin,
+            scale,
+            grid_height,
+        })
+    }
+
+    fn add(&mut self, water_class: u8, record: &XyzRecord) -> Result<(), Box<dyn Error>> {
+        if record.classification == 2 || record.classification == water_class {
+            let idx_x = heightmap_grid_index(record.x, self.xmin, self.scale, self.avg_alt.width());
+            let idx_y =
+                heightmap_grid_index(record.y, self.ymin, self.scale, self.avg_alt.height());
+            let cell = idx_x * self.grid_height + idx_y;
+            self.avg_alt[(idx_x, idx_y)] += record.z as f64;
+            self.counts[cell] = self.counts[cell]
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("heightmap cell count overflow"))?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> HeightMap {
+        for x in 0..self.avg_alt.width() {
+            for y in 0..self.grid_height {
+                let count = self.counts[x * self.grid_height + y];
+                if count > 0 {
+                    self.avg_alt[(x, y)] /= count as f64;
+                } else {
+                    self.avg_alt[(x, y)] = f64::NAN;
+                }
+            }
+        }
+        drop(self.counts);
+        interpolate_altitude_gaps(&mut self.avg_alt);
+        fill_nan_values(&mut self.avg_alt);
+        HeightMap {
+            xoffset: self.xmin,
+            yoffset: self.ymin,
+            scale: self.scale,
+            grid: self.avg_alt,
+        }
+    }
+}
+
 /// Create a heightmap from a point cloud file.
 ///
 /// Loads all the points and uses those that are classified as ground or water to create a heightmap using averages.
@@ -85,6 +187,62 @@ pub fn xyz2heightmap(
 pub(crate) struct HeightmapBuild {
     pub heightmap: HeightMap,
     pub points: Option<Vec<XyzRecord>>,
+}
+
+/// Heightmap from points already in memory. `bounds` is the same extent the file reader would use.
+pub(crate) fn heightmap_from_points(
+    config: &Config,
+    points: &[XyzRecord],
+    bounds: Option<PointBounds>,
+) -> Result<HeightMap, Box<dyn Error>> {
+    let scale = 2.0 * config.scalefactor;
+    if !(scale.is_finite() && scale > 0.0) {
+        return Err(anyhow::anyhow!("heightmap scale must be finite and positive").into());
+    }
+    let (xmin, xmax, ymin, ymax, count) = match bounds {
+        Some(bounds) => {
+            if bounds.invalid {
+                return Err(anyhow::anyhow!(
+                    "point cloud contains non-finite coordinates or elevation"
+                )
+                .into());
+            }
+            (
+                bounds.xmin,
+                bounds.xmax,
+                bounds.ymin,
+                bounds.ymax,
+                bounds.count,
+            )
+        }
+        None => {
+            let mut scanned = PointBounds::default();
+            for record in points {
+                scanned.add(record.x, record.y, record.z);
+            }
+            if scanned.invalid {
+                return Err(anyhow::anyhow!(
+                    "point cloud contains non-finite coordinates or elevation"
+                )
+                .into());
+            }
+            (
+                scanned.xmin,
+                scanned.xmax,
+                scanned.ymin,
+                scanned.ymax,
+                scanned.count,
+            )
+        }
+    };
+    if count == 0 {
+        return Err(anyhow::anyhow!("point cloud contains no points").into());
+    }
+    let mut ground = GroundAccumulator::new(scale, xmin, xmax, ymin, ymax)?;
+    for record in points {
+        ground.add(config.water_class, record)?;
+    }
+    Ok(ground.finish())
 }
 
 pub(crate) fn xyz2heightmap_with_bounds(
@@ -173,55 +331,16 @@ pub(crate) fn xyz2heightmap_with_bounds(
         return Err(anyhow::anyhow!("point cloud contains no points").into());
     }
 
-    // align bounding box to a grid with the required scale
-    let xmin = (xmin / scale).floor() * scale;
-    let ymin = (ymin / scale).floor() * scale;
-    let xmax = (xmax / scale).ceil() * scale;
-    let ymax = (ymax / scale).ceil() * scale;
-    if !(xmin.is_finite() && ymin.is_finite() && xmax.is_finite() && ymax.is_finite()) {
-        return Err(
-            anyhow::anyhow!("heightmap bounds exceed the supported coordinate range").into(),
-        );
-    }
-
-    let dimension = |min: f64, max: f64| -> anyhow::Result<usize> {
-        let cells = (max - min) / scale;
-        anyhow::ensure!(
-            cells.is_finite() && cells >= 0.0 && cells < usize::MAX as f64,
-            "heightmap dimensions exceed the supported range"
-        );
-        (cells as usize)
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("heightmap dimensions overflow"))
-    };
-    let w = dimension(xmin, xmax)?;
-    let grid_height = dimension(ymin, ymax)?;
-    let cells = w
-        .checked_mul(grid_height)
-        .ok_or_else(|| anyhow::anyhow!("heightmap dimensions overflow"))?;
-
-    // Sums become the height grid. Counts stay in a side array so the pair
-    // (f64, usize) is not kept alive through interpolation and gap filling.
-    let mut avg_alt = Vec2D::try_new(w, grid_height, 0.0)?;
-    let mut counts = Vec::<u32>::new();
-    counts
-        .try_reserve_exact(cells)
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    counts.resize(cells, 0);
+    let mut ground = GroundAccumulator::new(scale, xmin, xmax, ymin, ymax)?;
 
     let accumulation_started = profile.then(web_time::Instant::now);
     let mut reader = XyzInternalReader::new(fs.open(&xyz_file_in)?)?;
     // Keep one copy for the later vegetation passes when it fits. An 8 million
     // point sheet is about 200 MB and otherwise has to be read twice more.
     let mut retained_points = retain_points.then(|| {
-        const MAX_BYTES: u64 = 512 * 1024 * 1024;
-        let count = reader.record_count();
-        let bytes = count.saturating_mul(size_of::<XyzRecord>() as u64);
-        if bytes == 0 || bytes > MAX_BYTES || count > usize::MAX as u64 {
-            return None;
-        }
+        let capacity = reusable_point_capacity(reader.record_count())?;
         let mut points = Vec::new();
-        points.try_reserve_exact(count as usize).ok()?;
+        points.try_reserve_exact(capacity).ok()?;
         Some(points)
     });
 
@@ -229,21 +348,8 @@ pub(crate) fn xyz2heightmap_with_bounds(
         if let Some(Some(points)) = &mut retained_points {
             points.extend_from_slice(chunk);
         }
-        for r in chunk {
-            if r.classification == 2 || r.classification == config.water_class {
-                let x: f64 = r.x;
-                let y: f64 = r.y;
-                let elevation: f64 = r.z as f64;
-
-                // +0.5 rounding can push a point on xmax/ymax to idx == width/height.
-                let idx_x = heightmap_grid_index(x, xmin, scale, avg_alt.width());
-                let idx_y = heightmap_grid_index(y, ymin, scale, avg_alt.height());
-                let cell = idx_x * grid_height + idx_y;
-                avg_alt[(idx_x, idx_y)] += elevation;
-                counts[cell] = counts[cell]
-                    .checked_add(1)
-                    .ok_or_else(|| anyhow::anyhow!("heightmap cell count overflow"))?;
-            }
+        for record in chunk {
+            ground.add(config.water_class, record)?;
         }
     }
 
@@ -255,28 +361,7 @@ pub(crate) fn xyz2heightmap_with_bounds(
         );
     }
 
-    for x in 0..w {
-        for y in 0..grid_height {
-            let count = counts[x * grid_height + y];
-            if count > 0 {
-                avg_alt[(x, y)] /= count as f64;
-            } else {
-                avg_alt[(x, y)] = f64::NAN;
-            }
-        }
-    }
-    drop(counts);
-
-    interpolate_altitude_gaps(&mut avg_alt);
-
-    fill_nan_values(&mut avg_alt);
-
-    let hmap = HeightMap {
-        xoffset: xmin,
-        yoffset: ymin,
-        scale,
-        grid: avg_alt,
-    };
+    let hmap = ground.finish();
 
     Ok(HeightmapBuild {
         heightmap: hmap,
@@ -904,6 +989,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(scan, prepared.heightmap);
+        assert_eq!(
+            contours::heightmap_from_points(&config, &points, Some(bounds)).unwrap(),
+            scan
+        );
+        assert_eq!(
+            contours::heightmap_from_points(&config, &points, None).unwrap(),
+            scan
+        );
         assert_eq!(prepared.points.unwrap().len(), points.len());
         bounds.add(f64::NAN, 0.0, 1.0);
         assert!(
