@@ -5,6 +5,7 @@ use super::project::Projection;
 use super::simplify::simplify_ring;
 use crate::geometry::{BinaryDxf, Classification, Geometry};
 use geo::{Coord, LineString, Point, Simplify};
+use rayon::prelude::*;
 use std::path::Path;
 
 pub type Props = Vec<(&'static str, Value)>;
@@ -298,37 +299,56 @@ fn line_length(line: &LineString<f64>) -> f64 {
 impl Features {
     /// The features of the overview zoom: fewer and simpler (see `OVERVIEW_*`).
     pub fn overview(&self) -> Features {
-        let lines = |source: &[LineFeature], kinds: &[&str], min_length: f64| -> Vec<LineFeature> {
-            source
-                .iter()
-                .filter(|f| kind_of(&f.props).is_some_and(|k| kinds.contains(&k)))
-                .filter_map(|f| {
-                    let line = f.line.simplify(&OVERVIEW_LINE_TOLERANCE_M);
-                    (line.0.len() >= 2 && line_length(&line) >= min_length).then(|| LineFeature {
-                        line,
-                        props: f.props.clone(),
-                    })
-                })
-                .collect()
+        self.overview_with_threads(1)
+    }
+
+    /// Same selection as [`overview`](Self::overview), simplified on `threads` threads (0 = all cores).
+    /// Results stay in the source order.
+    pub fn overview_with_threads(&self, threads: usize) -> Features {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .expect("overview thread pool");
+        pool.install(|| self.overview_parallel())
+    }
+
+    fn overview_parallel(&self) -> Features {
+        let simplified_line = |f: &LineFeature, kinds: &[&str], min_length: f64| {
+            if !kind_of(&f.props).is_some_and(|kind| kinds.contains(&kind)) {
+                return None;
+            }
+            let line = f.line.simplify(&OVERVIEW_LINE_TOLERANCE_M);
+            (line.0.len() >= 2 && line_length(&line) >= min_length).then(|| LineFeature {
+                line,
+                props: f.props.clone(),
+            })
         };
-        // the larger cliff lines: of kinds cliff2 and cliff3, the clusters (size 2 and 3) and the single pieces that are long enough
-        let cliffs = |source: &[LineFeature]| -> Vec<LineFeature> {
-            let clustered = |f: &LineFeature| {
-                f.props
+        let contour = self
+            .contour
+            .par_iter()
+            .filter_map(|feature| {
+                simplified_line(feature, &OVERVIEW_CONTOUR_KINDS, OVERVIEW_MIN_LINE_M)
+            })
+            .collect();
+        // cliff2 and cliff3: clusters (size 2 and 3) and single pieces that stay long enough after simplification
+        let cliff = self
+            .cliff
+            .par_iter()
+            .filter_map(|feature| {
+                let clustered = feature
+                    .props
                     .iter()
-                    .any(|(k, v)| matches!((k, v), (&"size", Value::Int(n)) if *n >= 2))
-            };
-            lines(source, &OVERVIEW_CLIFF_KINDS, 0.0)
-                .into_iter()
-                .filter(|f| clustered(f) || line_length(&f.line) >= OVERVIEW_MIN_CLIFF_M)
-                .collect()
-        };
+                    .any(|(k, v)| matches!((k, v), (&"size", Value::Int(n)) if *n >= 2));
+                let feature = simplified_line(feature, &OVERVIEW_CLIFF_KINDS, 0.0)?;
+                (clustered || line_length(&feature.line) >= OVERVIEW_MIN_CLIFF_M).then_some(feature)
+            })
+            .collect();
         let vegetation = self
             .vegetation
-            .iter()
-            .filter_map(|f| {
-                let exterior = simplified_ring(f.polygon.exterior())?;
-                let holes = f
+            .par_iter()
+            .filter_map(|feature| {
+                let exterior = simplified_ring(feature.polygon.exterior())?;
+                let holes = feature
                     .polygon
                     .interiors()
                     .iter()
@@ -336,14 +356,14 @@ impl Features {
                     .collect();
                 Some(PolygonFeature {
                     polygon: geo::Polygon::new(exterior, holes),
-                    props: f.props.clone(),
+                    props: feature.props.clone(),
                 })
             })
             .collect();
         Features {
-            contour: lines(&self.contour, &OVERVIEW_CONTOUR_KINDS, OVERVIEW_MIN_LINE_M),
+            contour,
             formline: Vec::new(),
-            cliff: cliffs(&self.cliff),
+            cliff,
             knoll: Vec::new(),
             vegetation,
         }
@@ -512,6 +532,23 @@ mod overview_tests {
         assert_eq!(kinds(&o.cliff), ["cliff2", "cliff3"]);
         // the nearly straight line has lost its middle vertex
         assert_eq!(o.contour[0].line.0.len(), 2);
+        let parallel = f.overview_with_threads(0);
+        let coords = |features: &Features| {
+            features
+                .contour
+                .iter()
+                .chain(&features.cliff)
+                .flat_map(|feature| {
+                    feature
+                        .line
+                        .0
+                        .iter()
+                        .map(|c| (c.x.to_bits(), c.y.to_bits()))
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(coords(&parallel), coords(&o));
+        assert_eq!(kinds(&parallel.cliff), kinds(&o.cliff));
     }
 
     #[test]

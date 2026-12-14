@@ -316,7 +316,7 @@ pub fn build(runs: &Path, out_dir: &Path, options: &BuildOptions) -> anyhow::Res
     let overview = options
         .overview_zoom
         .filter(|&z| z < options.zoom)
-        .map(|z| (z, features.overview()));
+        .map(|z| (z, features.overview_with_threads(options.threads)));
     if let Some((z, lighter)) = &overview {
         let years = scan_year_ranges(&sheets, &projection, *z);
         let builder = TileBuilder {
