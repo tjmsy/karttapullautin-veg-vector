@@ -26,6 +26,7 @@ use crate::constants::{
 use crate::contours;
 use crate::crop;
 use crate::io::fs::FileSystem;
+use crate::io::xyz::XyzInternalReader;
 use crate::io::xyz::XyzInternalWriter;
 use crate::io::xyz::XyzRecord;
 use crate::knolls;
@@ -664,15 +665,22 @@ fn checked_image_dimension(pixels: f64) -> anyhow::Result<u32> {
     Ok(pixels as u32)
 }
 
-/// Points kept while converting input, so a vegetation-only run can skip reading them back.
+/// Points kept from the temporary cloud when the copy stays within the size cap.
+/// Later stages then skip another read of `xyztemp.xyz.bin`.
 struct ReusedPoints {
     points: Option<Vec<XyzRecord>>,
 }
 
 impl ReusedPoints {
-    fn new(enabled: bool) -> Self {
+    fn new() -> Self {
         Self {
-            points: enabled.then(Vec::new),
+            points: Some(Vec::new()),
+        }
+    }
+
+    fn from_vec(points: Vec<XyzRecord>) -> Self {
+        Self {
+            points: Some(points),
         }
     }
 
@@ -706,6 +714,33 @@ impl ReusedPoints {
 
     fn into_vec(self) -> Option<Vec<XyzRecord>> {
         self.points.filter(|points| !points.is_empty())
+    }
+}
+
+/// Read `xyztemp.xyz.bin` once when the cloud fits in the reuse cap.
+fn load_reusable_cloud(
+    fs: &impl FileSystem,
+    path: &Path,
+) -> anyhow::Result<Option<Vec<XyzRecord>>> {
+    let mut reader = XyzInternalReader::new(fs.open(path)?)
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let Some(capacity) = contours::reusable_point_capacity(reader.record_count()) else {
+        return Ok(None);
+    };
+    let mut points = Vec::new();
+    if points.try_reserve_exact(capacity).is_err() {
+        return Ok(None);
+    }
+    while let Some(chunk) = reader
+        .next_chunk()
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?
+    {
+        points.extend_from_slice(chunk);
+    }
+    if points.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(points))
     }
 }
 
@@ -763,9 +798,9 @@ fn process_tile_inner(
     let target_file = tmpfolder.join("xyztemp.xyz.bin");
     // Single-file conversion already sees every stored point. Recording the
     // bounds here lets the heightmap skip a second read of xyztemp.xyz.bin.
-    // When the copy fits, vegetation reuses those points and skips that read.
+    // When the copy fits, later stages reuse those points and skip that read.
     let mut converted_bounds = None;
-    let mut reused_points = ReusedPoints::new(config.vegeonly);
+    let mut reused_points = ReusedPoints::new();
 
     if filename.ends_with(".xyz") {
         // if we are here we don't know if the file has at least 6 columns, but we assume that it is in the format
@@ -815,7 +850,13 @@ fn process_tile_inner(
             las::LazParallelism::No
         });
         let mut reader = Reader::with_options(fs.open(input_file)?, options)?;
-        reused_points.reserve(reader.header().number_of_points());
+        let header_points = reader.header().number_of_points();
+        let expected_points = if thinfactor < 1.0 {
+            ((header_points as f64) * thinfactor).ceil() as u64
+        } else {
+            header_points
+        };
+        reused_points.reserve(expected_points);
 
         debug!("Writing records to {:?}", target_file);
         let mut writer = XyzInternalWriter::new(fs.create(&target_file)?);
@@ -869,7 +910,17 @@ fn process_tile_inner(
             debug!("Using prepared input file in place");
         } else {
             info!("Copying input file");
-            fs.copy(input_file, target_file)?;
+            fs.copy(input_file, &target_file)?;
+        }
+        if let Some(points) = load_reusable_cloud(fs, &target_file)? {
+            if bounds.is_none() {
+                let mut scanned = contours::PointBounds::default();
+                for record in &points {
+                    scanned.add(record.x, record.y, record.z);
+                }
+                converted_bounds = Some(scanned);
+            }
+            reused_points = ReusedPoints::from_vec(points);
         }
     } else {
         return Err(anyhow::anyhow!(
@@ -898,20 +949,14 @@ fn process_tile_inner(
     }
 
     let point_bounds = bounds.or(converted_bounds);
-    let contours::HeightmapBuild {
-        heightmap: xyz_03,
-        points: retained_points,
-    } = if let Some(points) = reused_points.into_vec() {
+    let cloud = reused_points.into_vec();
+    let xyz_03 = if let Some(points) = cloud.as_deref() {
         debug!(
             "Building ground heightmap from {} converted points",
             points.len()
         );
-        let heightmap = contours::heightmap_from_points(config, &points, point_bounds)
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        contours::HeightmapBuild {
-            heightmap,
-            points: Some(points),
-        }
+        contours::heightmap_from_points(config, points, point_bounds)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?
     } else {
         contours::xyz2heightmap_with_bounds(
             fs,
@@ -919,10 +964,11 @@ fn process_tile_inner(
             tmpfolder,
             "xyztemp.xyz.bin", //point cloud in
             point_bounds,
-            vegeonly && !cliffsonly && !contoursonly,
         )
         .map_err(|error| anyhow::anyhow!(error.to_string()))?
     };
+    // Contours do not read the cloud again. Drop it before that work.
+    let cloud = if contoursonly { None } else { cloud };
     // Later stages read the grid in memory. The file is for cliffs, or for a temp
     // directory that actually keeps it.
     let save_heightmap = if vegeonly && config.vector_output {
@@ -995,7 +1041,7 @@ fn process_tile_inner(
                     config,
                     tmpfolder,
                     Some(&xyz_03),
-                    retained_points.as_deref(),
+                    cloud.as_deref(),
                 )
             } else {
                 vegetation::makevege_reusing_points(
@@ -1003,7 +1049,7 @@ fn process_tile_inner(
                     config,
                     tmpfolder,
                     Some(&xyz_03),
-                    retained_points.as_deref(),
+                    cloud.as_deref(),
                 )
             };
             make_vegetation.map_err(|error| anyhow::anyhow!(error.to_string()))?;
@@ -1068,20 +1114,21 @@ fn process_tile_inner(
     if !cliffsonly && !contoursonly && !vegeonly {
         info!("Vegetation generation");
         timing.start_section("vegetation generation");
-        vegetation::makevege(fs, config, tmpfolder)
+        vegetation::makevege_reusing_points(fs, config, tmpfolder, None, cloud.as_deref())
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     }
 
     if !vegeonly && !contoursonly {
         info!("Cliff generation");
         timing.start_section("cliff generation");
-        cliffs::makecliffs(fs, config, tmpfolder)
+        cliffs::makecliffs_with_points(fs, config, tmpfolder, cloud.as_deref())
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     }
     if !vegeonly && !contoursonly && !cliffsonly && config.detectbuildings {
         info!("Detecting buildings");
         timing.start_section("detecting buildings");
-        blocks::blocks(fs, tmpfolder).map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        blocks::blocks_with_points(fs, tmpfolder, cloud.as_deref())
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     }
     if vegetation::vegetation_temp_is_reduced(config) {
         timing.start_section("temporary file cleanup");
@@ -1098,7 +1145,7 @@ fn process_tile_inner(
         render::draw_curves(fs, config, &mut img, tmpfolder, false, false)
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         timing.start_section("water cells");
-        vegetation::watercells(fs, config, tmpfolder)
+        vegetation::watercells_from(fs, config, tmpfolder, cloud.as_deref())
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         timing.start_section("dxf of the final layers");
         for name in ["out2", "formlines", "c2g", "c3g", "dotknolls"] {

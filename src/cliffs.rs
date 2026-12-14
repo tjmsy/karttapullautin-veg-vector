@@ -9,7 +9,7 @@ use crate::config::Config;
 use crate::geometry::{BinaryDxf, Bounds, Classification, Point2, Polylines};
 use crate::io::fs::FileSystem;
 use crate::io::heightmap::HeightMap;
-use crate::io::xyz::XyzInternalReader;
+use crate::io::xyz::{XyzInternalReader, XyzRecord, visit_slice_or};
 use crate::palette::{BLACK_RGB, WHITE_RGB};
 use crate::vec2d::Vec2D;
 
@@ -17,6 +17,15 @@ pub fn makecliffs(
     fs: &impl FileSystem,
     config: &Config,
     tmpfolder: &Path,
+) -> Result<(), Box<dyn Error>> {
+    makecliffs_with_points(fs, config, tmpfolder, None)
+}
+
+pub(crate) fn makecliffs_with_points(
+    fs: &impl FileSystem,
+    config: &Config,
+    tmpfolder: &Path,
+    points: Option<&[XyzRecord]>,
 ) -> Result<(), Box<dyn Error>> {
     info!("Identifying cliffs...");
 
@@ -90,9 +99,10 @@ pub fn makecliffs(
     let mut rng = rand::rng();
     let randdist = rand::distr::Bernoulli::new(cliff_thin)?;
 
-    let mut reader = XyzInternalReader::new(fs.open(&xyz_file_in)?)?;
-    while let Some(chunk) = reader.next_chunk()? {
-        for r in chunk {
+    visit_slice_or(
+        points,
+        || XyzInternalReader::new(fs.open(&xyz_file_in)?),
+        |r| {
             if cliff_thin == 1.0 || rng.sample(randdist) {
                 let (x, y, h) = (r.x, r.y, r.z as f64);
                 let r3 = r.classification;
@@ -105,8 +115,8 @@ pub fn makecliffs(
                         .push((x, y, h));
                 }
             }
-        }
-    }
+        },
+    )?;
 
     let w = ((xmax - xmin).floor() / 3.0) as usize;
     let h = ((ymax - ymin).floor() / 3.0) as usize;

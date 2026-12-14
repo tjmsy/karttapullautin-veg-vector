@@ -25,10 +25,19 @@ pub fn watercells(
     config: &Config,
     tmpfolder: &Path,
 ) -> Result<(), Box<dyn Error>> {
+    watercells_from(fs, config, tmpfolder, None)
+}
+
+pub(crate) fn watercells_from(
+    fs: &impl FileSystem,
+    config: &Config,
+    tmpfolder: &Path,
+    points: Option<&[XyzRecord]>,
+) -> Result<(), Box<dyn Error>> {
     let (x0, y0) = vegetation_corner(fs, tmpfolder)?;
     let (columns, rows) = water_grid_from_png(fs, tmpfolder);
     let mut counts = WaterCounts::new(columns, rows);
-    visit_points(fs, &tmpfolder.join("xyztemp.xyz.bin"), None, |record| {
+    visit_points(fs, &tmpfolder.join("xyztemp.xyz.bin"), points, |record| {
         let (x, y) = water_cell(record.x, record.y, x0, y0);
         counts.add(x, y, record.classification == config.water_class);
     })?;
@@ -171,17 +180,10 @@ fn visit_points(
     fs: &impl FileSystem,
     path: &Path,
     stored: Option<&[XyzRecord]>,
-    mut visit: impl FnMut(&XyzRecord),
+    visit: impl FnMut(&XyzRecord),
 ) -> Result<(), Box<dyn Error>> {
-    if let Some(points) = stored {
-        points.iter().for_each(visit);
-        return Ok(());
-    }
-    let mut reader = XyzInternalReader::new(fs.open(path)?)?;
-    while let Some(chunk) = reader.next_chunk()? {
-        chunk.iter().for_each(&mut visit);
-    }
-    Ok(())
+    crate::io::xyz::visit_slice_or(stored, || XyzInternalReader::new(fs.open(path)?), visit)
+        .map_err(|error| error.into())
 }
 
 /// Water counts for the 3 m cells. A dense grid avoids a hash lookup per point

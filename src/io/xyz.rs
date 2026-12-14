@@ -178,6 +178,23 @@ impl<R: Read> XyzInternalReader<R> {
     }
 }
 
+/// Visit `stored` when the caller already has the points. Otherwise open a reader.
+pub fn visit_slice_or<R: Read>(
+    stored: Option<&[XyzRecord]>,
+    open_reader: impl FnOnce() -> std::io::Result<XyzInternalReader<R>>,
+    mut visit: impl FnMut(&XyzRecord),
+) -> std::io::Result<()> {
+    if let Some(points) = stored {
+        points.iter().for_each(visit);
+        return Ok(());
+    }
+    let mut reader = open_reader()?;
+    while let Some(chunk) = reader.next_chunk()? {
+        chunk.iter().for_each(&mut visit);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod test {
     use std::io::Cursor;
@@ -243,5 +260,23 @@ mod test {
         }
         assert_eq!(seen, count);
         assert_eq!(chunks, 2);
+    }
+
+    #[test]
+    fn visit_uses_the_stored_slice_without_opening_a_reader() {
+        let stored = [XyzRecord {
+            x: 4.0,
+            ..Default::default()
+        }];
+        let mut seen = 0.0;
+        visit_slice_or(
+            Some(&stored),
+            || -> std::io::Result<XyzInternalReader<Cursor<Vec<u8>>>> {
+                panic!("stored points should not open the file");
+            },
+            |record| seen = record.x,
+        )
+        .unwrap();
+        assert_eq!(seen, 4.0);
     }
 }

@@ -6,9 +6,18 @@ use imageproc::rect::Rect;
 use log::info;
 use std::{error::Error, path::Path};
 
-use crate::io::{fs::FileSystem, heightmap::HeightMap, xyz::XyzInternalReader};
+use crate::io::xyz::{XyzInternalReader, XyzRecord, visit_slice_or};
+use crate::io::{fs::FileSystem, heightmap::HeightMap};
 
 pub fn blocks(fs: &impl FileSystem, tmpfolder: &Path) -> Result<(), Box<dyn Error>> {
+    blocks_with_points(fs, tmpfolder, None)
+}
+
+pub(crate) fn blocks_with_points(
+    fs: &impl FileSystem,
+    tmpfolder: &Path,
+    points: Option<&[XyzRecord]>,
+) -> Result<(), Box<dyn Error>> {
     info!("Identifying blocks...");
 
     let heightmap_in = tmpfolder.join("xyz2.hmap");
@@ -28,9 +37,10 @@ pub fn blocks(fs: &impl FileSystem, tmpfolder: &Path) -> Result<(), Box<dyn Erro
     let white = WHITE_RGBA;
 
     let xyz_file_in = tmpfolder.join("xyztemp.xyz.bin");
-    let mut reader = XyzInternalReader::new(fs.open(&xyz_file_in)?)?;
-    while let Some(chunk) = reader.next_chunk()? {
-        for r in chunk {
+    visit_slice_or(
+        points,
+        || XyzInternalReader::new(fs.open(&xyz_file_in)?),
+        |r| {
             let (x, y, h) = (r.x, r.y, r.z as f64);
             let r3 = r.classification;
             let r4 = r.number_of_returns;
@@ -65,8 +75,8 @@ pub fn blocks(fs: &impl FileSystem, tmpfolder: &Path) -> Result<(), Box<dyn Erro
                     white,
                 );
             }
-        }
-    }
+        },
+    )?;
 
     img2.write_to(
         &mut fs.create(tmpfolder.join("blocks2.png"))?,

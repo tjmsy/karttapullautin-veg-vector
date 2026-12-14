@@ -181,12 +181,7 @@ pub fn xyz2heightmap(
     tmpfolder: &Path,
     xyzfilein: &str, // this should be point cloud in
 ) -> Result<HeightMap, Box<dyn Error>> {
-    Ok(xyz2heightmap_with_bounds(fs, config, tmpfolder, xyzfilein, None, false)?.heightmap)
-}
-
-pub(crate) struct HeightmapBuild {
-    pub heightmap: HeightMap,
-    pub points: Option<Vec<XyzRecord>>,
+    xyz2heightmap_with_bounds(fs, config, tmpfolder, xyzfilein, None)
 }
 
 /// Heightmap from points already in memory. `bounds` is the same extent the file reader would use.
@@ -251,8 +246,7 @@ pub(crate) fn xyz2heightmap_with_bounds(
     tmpfolder: &Path,
     xyzfilein: &str,
     bounds: Option<PointBounds>,
-    retain_points: bool,
-) -> Result<HeightmapBuild, Box<dyn Error>> {
+) -> Result<HeightMap, Box<dyn Error>> {
     info!("Generating heightmap...");
     let scale = 2.0 * config.scalefactor;
     if !(scale.is_finite() && scale > 0.0) {
@@ -335,19 +329,8 @@ pub(crate) fn xyz2heightmap_with_bounds(
 
     let accumulation_started = profile.then(web_time::Instant::now);
     let mut reader = XyzInternalReader::new(fs.open(&xyz_file_in)?)?;
-    // Keep one copy for the later vegetation passes when it fits. An 8 million
-    // point sheet is about 200 MB and otherwise has to be read twice more.
-    let mut retained_points = retain_points.then(|| {
-        let capacity = reusable_point_capacity(reader.record_count())?;
-        let mut points = Vec::new();
-        points.try_reserve_exact(capacity).ok()?;
-        Some(points)
-    });
 
     while let Some(chunk) = reader.next_chunk()? {
-        if let Some(Some(points)) = &mut retained_points {
-            points.extend_from_slice(chunk);
-        }
         for record in chunk {
             ground.add(config.water_class, record)?;
         }
@@ -361,12 +344,7 @@ pub(crate) fn xyz2heightmap_with_bounds(
         );
     }
 
-    let hmap = ground.finish();
-
-    Ok(HeightmapBuild {
-        heightmap: hmap,
-        points: retained_points.flatten(),
-    })
+    Ok(ground.finish())
 }
 
 /// Interpolate missing values in scan order using the nearest already-available value on the
@@ -985,10 +963,9 @@ mod tests {
             folder,
             "points.xyz.bin",
             Some(bounds),
-            true,
         )
         .unwrap();
-        assert_eq!(scan, prepared.heightmap);
+        assert_eq!(scan, prepared);
         assert_eq!(
             contours::heightmap_from_points(&config, &points, Some(bounds)).unwrap(),
             scan
@@ -997,7 +974,6 @@ mod tests {
             contours::heightmap_from_points(&config, &points, None).unwrap(),
             scan
         );
-        assert_eq!(prepared.points.unwrap().len(), points.len());
         bounds.add(f64::NAN, 0.0, 1.0);
         assert!(
             contours::xyz2heightmap_with_bounds(
@@ -1006,7 +982,6 @@ mod tests {
                 folder,
                 "points.xyz.bin",
                 Some(bounds),
-                false,
             )
             .is_err()
         );
@@ -1017,7 +992,6 @@ mod tests {
                 folder,
                 "points.xyz.bin",
                 Some(Default::default()),
-                false,
             )
             .is_err()
         );
