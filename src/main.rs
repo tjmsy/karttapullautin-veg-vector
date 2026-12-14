@@ -2,6 +2,7 @@ use log::debug;
 use log::info;
 use pullauta::config::Config;
 use pullauta::io::fs::FileSystem;
+use pullauta::io::fs::memory::MemoryFileSystem;
 use rayon::prelude::*;
 use std::env;
 use std::fs;
@@ -710,31 +711,8 @@ fn main() {
         }
 
         if config.experimental_use_in_memory_fs {
-            // copy all the input files into the memory file system
-            let fs = pullauta::io::fs::memory::MemoryFileSystem::new();
-
-            cli_result("batch", fs.create_dir_all(&config.lazfolder));
-            let mut inputs = Vec::new();
-            for file in cli_result("batch", fs::read_dir(&config.lazfolder)) {
-                let file = cli_result("batch", file);
-                let kind = cli_result("batch", file.file_type());
-                if kind.is_dir() {
-                    continue;
-                }
-                inputs.push(file.path());
-            }
-            if !config.vectorconf.is_empty() {
-                inputs.push(PathBuf::from(&config.vectorconf));
-            }
-            // Reading the sheets is independent. The copy into memory happens after each
-            // file's directory entry is created, so the reads overlap.
-            cli_result(
-                "batch",
-                inputs.par_iter().try_for_each(|path| {
-                    println!("Copying {} into memory fs", path.display());
-                    fs.load_from_disk(path, path)
-                }),
-            );
+            let fs = MemoryFileSystem::new();
+            cli_result("batch", load_batch_into_memory(&fs, &config));
 
             pullauta::process::launch_threads_for_targets(
                 fs.clone(),
@@ -744,27 +722,7 @@ fn main() {
             )
             .unwrap_or_else(batch_failed);
 
-            // copy outputs back to disk. batchoutfolder is the map output. Working
-            // directories (temp{thread}, and temp_{tile}_dir when savetempfolders
-            // is set) sit next to it and are part of the on-disk result too.
-            info!(
-                "Copying {} from memory fs to disk",
-                config.batchoutfolder.as_str()
-            );
-            cli_result(
-                "batch",
-                fs.save_to_disk(&config.batchoutfolder, &config.batchoutfolder),
-            );
-            for path in cli_result("batch", fs.list(".")) {
-                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                    continue;
-                };
-                if !name.starts_with("temp") {
-                    continue;
-                }
-                info!("Copying {} from memory fs to disk", path.display());
-                cli_result("batch", fs.save_to_disk(&path, &path));
-            }
+            cli_result("batch", save_memory_batch(&fs, &config));
         } else {
             pullauta::process::launch_threads_for_targets(
                 fs,
@@ -798,15 +756,13 @@ fn main() {
         }
 
         if config.experimental_use_in_memory_fs {
-            let fs = pullauta::io::fs::memory::MemoryFileSystem::new();
+            let fs = MemoryFileSystem::new();
 
             debug!("Copying input file into memory fs: {command}");
-            // copy the input file into the memory file system
             cli_result(
                 "process tile",
                 fs.load_from_disk(Path::new(&command), Path::new("input.laz")),
             );
-
             debug!("Done");
 
             cli_result(
@@ -820,24 +776,7 @@ fn main() {
                     norender,
                 ),
             );
-
-            // now write the output files to disk. The thread id is part of the
-            // rendered file name (`pullautus.png` only when it is empty).
-            for name in [
-                format!("pullautus{thread}.png"),
-                format!("pullautus{thread}.pgw"),
-                format!("pullautus_depr{thread}.png"),
-                format!("pullautus_depr{thread}.pgw"),
-            ] {
-                if fs.exists(&name) {
-                    info!("Copying {name} from memory fs to disk");
-                    cli_result("process tile", fs.save_to_disk(&name, &name));
-                }
-            }
-            if fs.exists(&tmpfolder) {
-                info!("Copying {} from memory fs to disk", tmpfolder.display());
-                cli_result("process tile", fs.save_to_disk(&tmpfolder, &tmpfolder));
-            }
+            cli_result("process tile", save_memory_tile(&fs, &thread, &tmpfolder));
         } else {
             cli_result(
                 "process tile",
@@ -852,6 +791,69 @@ fn main() {
             );
         }
     }
+}
+
+fn load_batch_into_memory(fs: &MemoryFileSystem, config: &Config) -> std::io::Result<()> {
+    fs.create_dir_all(&config.lazfolder)?;
+    let mut inputs = Vec::new();
+    for file in fs::read_dir(&config.lazfolder)? {
+        let file = file?;
+        if file.file_type()?.is_dir() {
+            continue;
+        }
+        inputs.push(file.path());
+    }
+    if !config.vectorconf.is_empty() {
+        inputs.push(PathBuf::from(&config.vectorconf));
+    }
+    // Reading the sheets is independent. The copy into memory happens after each
+    // file's directory entry is created, so the reads overlap.
+    inputs.par_iter().try_for_each(|path| {
+        println!("Copying {} into memory fs", path.display());
+        fs.load_from_disk(path, path)
+    })
+}
+
+fn save_memory_batch(fs: &MemoryFileSystem, config: &Config) -> std::io::Result<()> {
+    // batchoutfolder is the map output. Working directories (temp{thread}, and
+    // temp_{tile}_dir when savetempfolders is set) sit next to it and are part of
+    // the on-disk result too.
+    info!(
+        "Copying {} from memory fs to disk",
+        config.batchoutfolder.as_str()
+    );
+    fs.save_to_disk(&config.batchoutfolder, &config.batchoutfolder)?;
+    for path in fs.list(".")? {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("temp") {
+            continue;
+        }
+        info!("Copying {} from memory fs to disk", path.display());
+        fs.save_to_disk(&path, &path)?;
+    }
+    Ok(())
+}
+
+fn save_memory_tile(fs: &MemoryFileSystem, thread: &str, tmpfolder: &Path) -> std::io::Result<()> {
+    // The thread id is part of the rendered file name (`pullautus.png` only when it is empty).
+    for name in [
+        format!("pullautus{thread}.png"),
+        format!("pullautus{thread}.pgw"),
+        format!("pullautus_depr{thread}.png"),
+        format!("pullautus_depr{thread}.pgw"),
+    ] {
+        if fs.exists(&name) {
+            info!("Copying {name} from memory fs to disk");
+            fs.save_to_disk(&name, &name)?;
+        }
+    }
+    if fs.exists(tmpfolder) {
+        info!("Copying {} from memory fs to disk", tmpfolder.display());
+        fs.save_to_disk(tmpfolder, tmpfolder)?;
+    }
+    Ok(())
 }
 
 fn batch_failed(error: anyhow::Error) {
