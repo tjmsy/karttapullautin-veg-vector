@@ -97,6 +97,19 @@ impl MemoryFileSystem {
         root.get_directory(path).is_ok()
     }
 
+    /// Clone the shared bytes and drop the tree lock before the caller reads them.
+    fn read_bytes(&self, path: &Path) -> io::Result<FileData> {
+        let root = self.root.read().expect("root lock poisoned");
+        let parent = file_parent(path)?;
+        let dir = root.get_directory(parent)?;
+        let name = file_name(path)?;
+        let file = dir
+            .files
+            .get(&name)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "file not found"))?;
+        Ok(file.data.read().expect("file data lock poisoned").clone())
+    }
+
     /// Same as [`FileSystem::create`], but the concrete writer can reserve its buffer.
     fn create_writer(&self, path: &Path) -> io::Result<WritableFile> {
         let mut root = self.root.write().expect("root lock poisoned");
@@ -330,21 +343,18 @@ impl FileSystem for MemoryFileSystem {
     }
 
     fn list(&self, path: impl AsRef<Path>) -> Result<Vec<PathBuf>, io::Error> {
-        let root = self.root.read().expect("root lock poisoned");
         let path = path.as_ref();
-
-        // find the directory
-        let dir = root.get_directory(path)?;
-
-        // list the contents
-        let mut entries = vec![];
-        for name in dir.subdirs.keys() {
-            entries.push(path.join(name));
-        }
-        for name in dir.files.keys() {
-            entries.push(path.join(name));
-        }
-        Ok(entries)
+        // Copy the names, then build the paths after releasing the tree lock. Joining paths
+        // allocates, and a writer blocked on this lock cannot start the next file.
+        let (parent, names) = {
+            let root = self.root.read().expect("root lock poisoned");
+            let dir = root.get_directory(path)?;
+            let mut names = Vec::with_capacity(dir.subdirs.len() + dir.files.len());
+            names.extend(dir.subdirs.keys().cloned());
+            names.extend(dir.files.keys().cloned());
+            (path.to_path_buf(), names)
+        };
+        Ok(names.into_iter().map(|name| parent.join(name)).collect())
     }
 
     fn exists(&self, path: impl AsRef<Path>) -> bool {
@@ -400,32 +410,16 @@ impl FileSystem for MemoryFileSystem {
     }
 
     fn read_to_string(&self, path: impl AsRef<Path>) -> Result<String, io::Error> {
-        let root = self.root.read().expect("root lock poisoned");
-        let path = path.as_ref();
-
-        let parent = file_parent(path)?;
-
-        // find the directory
-        let dir = root.get_directory(parent)?;
-
-        // get file name
-        let name = file_name(path)?;
-
-        // get the file entry
-        let file = match dir.files.get(&name) {
-            Some(file) => file,
-            None => return Err(io::Error::new(io::ErrorKind::NotFound, "file not found")),
-        };
-
-        // create a reader by cloning the Arc
-        let data = file.data.read().unwrap();
-
-        // convert to string lossily expecting all data to be valid utf8
-        let str = str::from_utf8(&data.0).map_err(|e| {
-            io::Error::new(io::ErrorKind::InvalidInput, format!("invalid UTF-8: {e} "))
+        let bytes = self.read_bytes(path.as_ref())?;
+        // Validate and copy after the tree lock is released. A large text file would otherwise
+        // block every other file operation for the whole copy.
+        let text = str::from_utf8(bytes.as_ref()).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid UTF-8: {error}"),
+            )
         })?;
-
-        Ok(str.to_string())
+        Ok(text.to_string())
     }
 
     fn remove_file(&self, path: impl AsRef<Path>) -> Result<(), io::Error> {
