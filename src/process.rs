@@ -70,6 +70,27 @@ struct ProcessTileExtras<'a> {
     points: Option<PointRecords<'a>>,
 }
 
+/// World coordinates of one raw LAS record, read straight from the point bytes.
+/// `PointData`'s column iterators walk the buffer once per field, which made
+/// converting a chunk several times slower than decoding it.
+fn raw_xyz(record: &[u8], scale: [f64; 3], offset: [f64; 3]) -> (f64, f64, f64) {
+    let scaled = |start: usize, axis: usize| {
+        scale[axis] * f64::from(i32::from_le_bytes(record[start..start + 4].try_into().unwrap()))
+            + offset[axis]
+    };
+    (scaled(0, 0), scaled(4, 1), scaled(8, 2))
+}
+
+/// Classification, number of returns and return number from one raw record.
+fn raw_returns(record: &[u8], extended: bool) -> (u8, u8, u8) {
+    let flags = record[14];
+    if extended {
+        (record[16], (flags >> 4) & 15, flags & 15)
+    } else {
+        (record[15] & 0b0001_1111, (flags >> 3) & 7, flags & 7)
+    }
+}
+
 fn fan_out_unthinned(
     points: &[XyzRecord],
     destinations: &[(InputFileIndex, crate::plan::Rect, bool)],
@@ -253,6 +274,18 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Sync + Clone + 'static>
                         let mut reader = Reader::with_options(fs.open(&laz_p.path)?, options)?;
 
                         let mut pd = PointDataBuilder::new().for_header(reader.header()).build();
+                        let extended = reader.header().point_format().is_extended;
+                        let transforms = *reader.header().transforms();
+                        let scale = [
+                            transforms.x.scale,
+                            transforms.y.scale,
+                            transforms.z.scale,
+                        ];
+                        let offset = [
+                            transforms.x.offset,
+                            transforms.y.offset,
+                            transforms.z.offset,
+                        ];
                         let destinations = to
                             .iter()
                             .map(|&to_i| {
@@ -282,28 +315,19 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Sync + Clone + 'static>
                                 // path decoded the whole chunk again for each tile.
                                 let route_started = profile_extract.then(Instant::now);
                                 decoded.clear();
-                                for (
-                                    pt_x,
-                                    pt_y,
-                                    pt_z,
-                                    pt_classification,
-                                    pt_number_of_returns,
-                                    pt_return_number,
-                                ) in izip!(
-                                    pd.x(),
-                                    pd.y(),
-                                    pd.z(),
-                                    pd.classification(),
-                                    pd.number_of_returns(),
-                                    pd.return_number()
-                                ) {
+                                let bytes = pd.resize_for(n as usize);
+                                let stride = bytes.len() / n as usize;
+                                for record in bytes.chunks_exact(stride) {
+                                    let (x, y, z) = raw_xyz(record, scale, offset);
+                                    let (classification, number_of_returns, return_number) =
+                                        raw_returns(record, extended);
                                     decoded.push(XyzRecord {
-                                        x: pt_x,
-                                        y: pt_y,
-                                        z: (pt_z + zoff) as f32,
-                                        classification: pt_classification,
-                                        number_of_returns: pt_number_of_returns,
-                                        return_number: pt_return_number,
+                                        x,
+                                        y,
+                                        z: (z + zoff) as f32,
+                                        classification,
+                                        number_of_returns,
+                                        return_number,
                                         ..Default::default()
                                     });
                                 }
@@ -408,32 +432,27 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Sync + Clone + 'static>
                                     let route_started = profile_extract.then(Instant::now);
                                     records.clear();
                                     let mut bounds = contours::PointBounds::default();
-                                    for (
-                                        pt_x,
-                                        pt_y,
-                                        pt_z,
-                                        pt_classification,
-                                        pt_number_of_returns,
-                                        pt_return_number,
-                                    ) in izip!(
-                                        pd.x(),
-                                        pd.y(),
-                                        pd.z(),
-                                        pd.classification(),
-                                        pd.number_of_returns(),
-                                        pd.return_number()
-                                    ) {
-                                        if (to_self || padded_bounds.contains(pt_x, pt_y))
+                                    let bytes = pd.resize_for(n as usize);
+                                    let stride = bytes.len() / n as usize;
+                                    for record in bytes.chunks_exact(stride) {
+                                        let (x, y, z) = raw_xyz(record, scale, offset);
+                                        if (to_self || padded_bounds.contains(x, y))
                                             && (thinfactor == 1.0 || rng.sample(randdist))
                                         {
-                                            bounds.add(pt_x, pt_y, (pt_z + zoff) as f32);
+                                            let z = (z + zoff) as f32;
+                                            bounds.add(x, y, z);
+                                            let (
+                                                classification,
+                                                number_of_returns,
+                                                return_number,
+                                            ) = raw_returns(record, extended);
                                             records.push(crate::io::xyz::XyzRecord {
-                                                x: pt_x,
-                                                y: pt_y,
-                                                z: (pt_z + zoff) as f32,
-                                                classification: pt_classification,
-                                                number_of_returns: pt_number_of_returns,
-                                                return_number: pt_return_number,
+                                                x,
+                                                y,
+                                                z,
+                                                classification,
+                                                number_of_returns,
+                                                return_number,
                                                 ..Default::default()
                                             });
                                         }
@@ -1640,11 +1659,32 @@ pub fn batch_process<T: Into<PreparedTile>>(
 
 #[cfg(test)]
 mod tests {
-    use super::{checked_image_dimension, parse_xyz_line, process_tile, read_world_file};
+    use super::{
+        checked_image_dimension, parse_xyz_line, process_tile, raw_returns, raw_xyz,
+        read_world_file,
+    };
     use crate::io::fs::{FileSystem, memory::MemoryFileSystem};
     use crate::io::xyz::XyzRecord;
     use std::io::Write;
     use std::path::Path;
+
+    #[test]
+    fn raw_records_match_the_point_data_columns() {
+        let scale = [0.01, 0.01, 0.01];
+        let offset = [1000.0, 2000.0, -50.0];
+        let xyz = |x: i32, y: i32, z: i32| {
+            [x.to_le_bytes(), y.to_le_bytes(), z.to_le_bytes()].concat()
+        };
+        let mut legacy = xyz(-250, 4000, 1234);
+        legacy.extend_from_slice(&[0, 0, (2 << 3) | 1, 0b1010_0011]);
+        let (x, y, z) = raw_xyz(&legacy, scale, offset);
+        assert_eq!((x, y, z), (997.5, 2040.0, -37.66), "got {x}, {y}, {z}");
+        assert_eq!(raw_returns(&legacy, false), (3, 2, 1));
+
+        let mut extended = xyz(0, 0, 0);
+        extended.extend_from_slice(&[0, 0, (9 << 4) | 7, 0, 19]);
+        assert_eq!(raw_returns(&extended, true), (19, 9, 7));
+    }
 
     #[test]
     fn xyz_text_parser_accepts_whitespace_and_optional_fields() {
