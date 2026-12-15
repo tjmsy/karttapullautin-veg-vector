@@ -451,13 +451,14 @@ fn makevege_impl(
         ug: u32,
     }
     let mut ug = Vec2D::new(w_block_step, h_block_step, UggItem::default()); // block / step
+    // Vector tiles only read vegetation.png, so this mode never draws the undergrowth grid.
+    let vegetation_tiles_only =
+        config.vegeonly && config.vector_output && !config.savetempfiles && !vege_bitmode;
 
     struct SecondHit {
         cell: (usize, usize),
         first: u32,
-        ug_cell: (usize, usize),
-        ugg: f32,
-        ug: u32,
+        undergrowth: Option<((usize, usize), f32, u32)>,
         ground: u32,
         green: Option<f32>,
         high: u32,
@@ -480,29 +481,31 @@ fn makevege_impl(
 
                 let thelele = hmap.interpolate(x, y);
                 let hh = h - thelele;
-                let (ugg, ug) = if hh <= 1.2 {
-                    if r3 == 2 {
-                        (1.0, 0)
-                    } else if hh > 0.25 {
-                        (0.0, 1)
+                let undergrowth = (!vegetation_tiles_only).then(|| {
+                    let (ugg, ug) = if hh <= 1.2 {
+                        if r3 == 2 {
+                            (1.0, 0)
+                        } else if hh > 0.25 {
+                            (0.0, 1)
+                        } else {
+                            (1.0, 0)
+                        }
                     } else {
-                        (1.0, 0)
-                    }
-                } else {
-                    (0.05, 0)
-                };
+                        (0.05, 0)
+                    };
+                    let cell = (
+                        ((x - xmin) / block / (step as f64)) as usize,
+                        ((y - ymin) / block / (step as f64)) as usize,
+                    );
+                    (cell, ugg, ug)
+                });
 
                 let xx = ((x - xmin) / block) as usize;
                 let yy = ((y - ymin) / block) as usize;
                 let mut hit = SecondHit {
                     cell: (xx, yy),
                     first: u32::from(r5 == 1),
-                    ug_cell: (
-                        ((x - xmin) / block / (step as f64)) as usize,
-                        ((y - ymin) / block / (step as f64)) as usize,
-                    ),
-                    ugg,
-                    ug,
+                    undergrowth,
                     ground: 0,
                     green: None,
                     high: 0,
@@ -548,11 +551,13 @@ fn makevege_impl(
                     return;
                 };
                 firsthit[hit.cell] += hit.first;
-                let ug_entry = &mut ug[hit.ug_cell];
-                if hit.ug > 0 {
-                    ug_entry.ug += hit.ug;
-                } else {
-                    ug_entry.ugg += hit.ugg;
+                if let Some((cell, ugg, count)) = hit.undergrowth {
+                    let ug_entry = &mut ug[cell];
+                    if count > 0 {
+                        ug_entry.ug += count;
+                    } else {
+                        ug_entry.ugg += ugg;
+                    }
                 }
                 ghit[hit.cell] += hit.ground;
                 if let Some(green) = hit.green {
@@ -738,8 +743,6 @@ fn makevege_impl(
     };
     let (mut imggr1, imgye2) = beside(move || filter_greens(imggr1), move || filter_yellow(imgye2));
 
-    let vegetation_tiles_only =
-        config.vegeonly && config.vector_output && !config.savetempfiles && !vege_bitmode;
     let keep_layer_files = !vegetation_temp_is_reduced(config);
     if keep_layer_files {
         let save_png = |image: &PalettedImage, name: &str| {
