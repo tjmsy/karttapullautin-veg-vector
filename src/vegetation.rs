@@ -3,6 +3,7 @@ use imageproc::drawing::{draw_filled_circle_mut, draw_filled_rect_mut, draw_line
 use imageproc::filter::median_filter;
 use imageproc::rect::Rect;
 use log::info;
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::error::Error;
 use std::f32::consts::SQRT_2;
@@ -181,6 +182,50 @@ fn visit_points(
     }
 }
 
+/// Points mapped on the thread pool at a time.
+const UPDATE_BLOCK_POINTS: usize = if cfg!(test) { 1 << 12 } else { 1 << 18 };
+
+/// Map every point and its index to an update on the thread pool, then apply the
+/// updates in cloud order, so floating-point sums match a single pass.
+fn apply_point_updates<U: Send>(
+    fs: &impl FileSystem,
+    path: &Path,
+    stored: Option<PointRecords<'_>>,
+    map: impl Fn(usize, &XyzRecord) -> U + Sync,
+    mut apply: impl FnMut(U),
+) -> Result<(), Box<dyn Error>> {
+    let mut updates = Vec::new();
+    let mut first = 0;
+    let mut run = |block: &[XyzRecord]| {
+        let base = first;
+        block
+            .par_iter()
+            .enumerate()
+            .map(|(offset, record)| map(base + offset, record))
+            .collect_into_vec(&mut updates);
+        updates.drain(..).for_each(&mut apply);
+        first += block.len();
+    };
+    if let Some(points) = stored {
+        points
+            .slices()
+            .flat_map(|slice| slice.chunks(UPDATE_BLOCK_POINTS))
+            .for_each(run);
+        return Ok(());
+    }
+    let mut reader = XyzInternalReader::new(fs.open(path)?)?;
+    let mut block = Vec::with_capacity(UPDATE_BLOCK_POINTS);
+    while let Some(chunk) = reader.next_chunk()? {
+        block.extend_from_slice(chunk);
+        if block.len() >= UPDATE_BLOCK_POINTS {
+            run(&block);
+            block.clear();
+        }
+    }
+    run(&block);
+    Ok(())
+}
+
 /// Water counts for the 3 m cells. A dense grid avoids a hash lookup per point
 /// on a normal sheet; cells outside that grid stay in the map.
 struct WaterCounts {
@@ -327,41 +372,64 @@ fn makevege_impl(
     let mut yhit = Vec2D::new(w_3, h_3, 0_u32); // 3.0
     let mut noyhit = Vec2D::new(w_3, h_3, 0_u32); // 3.0
 
-    let mut i = 0;
+    let thinned = |i: usize| vegethin == 0 || ((i + 1) as u32).is_multiple_of(vegethin);
+
+    struct FirstHit {
+        top: (usize, usize),
+        h: f64,
+        cell: (usize, usize),
+        yellow: u32,
+        other: u32,
+    }
     let mut water_cells = collect_water.then(|| WaterCounts::new(w_3, h_3));
-    visit_points(fs, &xyz_file_in, points, |r| {
-        if let Some(cells) = &mut water_cells {
-            let (x, y) = water_cell(r.x, r.y, xmin, ymax);
-            cells.add(x, y, r.classification == config.water_class);
-        }
-        if vegethin == 0 || ((i + 1) as u32).is_multiple_of(vegethin) {
-            let x: f64 = r.x;
-            let y: f64 = r.y;
-            let h: f64 = r.z as f64;
-            let r3 = r.classification;
-            let r4 = r.number_of_returns;
-            let r5 = r.return_number;
+    apply_point_updates(
+        fs,
+        &xyz_file_in,
+        points,
+        |i, r| {
+            let water = collect_water.then(|| {
+                let cell = water_cell(r.x, r.y, xmin, ymax);
+                (cell, r.classification == config.water_class)
+            });
+            let hit = thinned(i).then(|| {
+                let x: f64 = r.x;
+                let y: f64 = r.y;
+                let h: f64 = r.z as f64;
+                let r3 = r.classification;
+                let r4 = r.number_of_returns;
+                let r5 = r.return_number;
 
-            let xx = ((x - xmin) / block) as usize;
-            let yy = ((y - ymin) / block) as usize;
-            let t = &mut top[(xx, yy)];
-            if h > *t {
-                *t = h;
+                let (yellow, other) = if r3 == 2 || h < yellowheight + hmap.cell_elevation(x, y) {
+                    (1, 0)
+                } else if r4 == 1 && r5 == 1 {
+                    (0, yellowfirstlast)
+                } else {
+                    (0, 1)
+                };
+                FirstHit {
+                    top: (((x - xmin) / block) as usize, ((y - ymin) / block) as usize),
+                    h,
+                    cell: (((x - xmin) / 3.0) as usize, ((y - ymin) / 3.0) as usize),
+                    yellow,
+                    other,
+                }
+            });
+            (water, hit)
+        },
+        |(water, hit)| {
+            if let (Some(cells), Some(((x, y), wet))) = (&mut water_cells, water) {
+                cells.add(x, y, wet);
             }
-            let xx = ((x - xmin) / 3.0) as usize;
-            let yy = ((y - ymin) / 3.0) as usize;
-
-            if r3 == 2 || h < yellowheight + hmap.cell_elevation(x, y) {
-                yhit[(xx, yy)] += 1;
-            } else if r4 == 1 && r5 == 1 {
-                noyhit[(xx, yy)] += yellowfirstlast;
-            } else {
-                noyhit[(xx, yy)] += 1;
+            if let Some(hit) = hit {
+                let t = &mut top[hit.top];
+                if hit.h > *t {
+                    *t = hit.h;
+                }
+                yhit[hit.cell] += hit.yellow;
+                noyhit[hit.cell] += hit.other;
             }
-        }
-
-        i += 1;
-    })?;
+        },
+    )?;
     // The second pass needs `top`, not the water file. Count cells here and write them while that pass runs.
     let water_cells = water_cells.map(WaterCounts::into_wet_cells);
     // rebind the variables to be non-mut for the rest of the function
@@ -384,10 +452,25 @@ fn makevege_impl(
     }
     let mut ug = Vec2D::new(w_block_step, h_block_step, UggItem::default()); // block / step
 
+    struct SecondHit {
+        cell: (usize, usize),
+        first: u32,
+        ug_cell: (usize, usize),
+        ugg: f32,
+        ug: u32,
+        ground: u32,
+        green: Option<f32>,
+        high: u32,
+    }
     let mut scan_rest = || -> Result<(), Box<dyn Error>> {
-        let mut i = 0;
-        visit_points(fs, &xyz_file_in, points, |r| {
-            if vegethin == 0 || ((i + 1) as u32).is_multiple_of(vegethin) {
+        apply_point_updates(
+            fs,
+            &xyz_file_in,
+            points,
+            |i, r| {
+                if !thinned(i) {
+                    return None;
+                }
                 let x: f64 = r.x;
                 let y: f64 = r.y;
                 let h: f64 = r.z as f64 - zoffset;
@@ -395,37 +478,40 @@ fn makevege_impl(
                 let r4 = r.number_of_returns;
                 let r5 = r.return_number;
 
-                if r5 == 1 {
-                    let xx = ((x - xmin) / block) as usize;
-                    let yy = ((y - ymin) / block) as usize;
-                    firsthit[(xx, yy)] += 1;
-                }
-
                 let thelele = hmap.interpolate(x, y);
-
-                let xx = ((x - xmin) / block / (step as f64)) as usize;
-                let yy = ((y - ymin) / block / (step as f64)) as usize;
                 let hh = h - thelele;
-                let ug_entry = &mut ug[(xx, yy)];
-                if hh <= 1.2 {
+                let (ugg, ug) = if hh <= 1.2 {
                     if r3 == 2 {
-                        ug_entry.ugg += 1.0;
+                        (1.0, 0)
                     } else if hh > 0.25 {
-                        ug_entry.ug += 1;
+                        (0.0, 1)
                     } else {
-                        ug_entry.ugg += 1.0;
+                        (1.0, 0)
                     }
                 } else {
-                    ug_entry.ugg += 0.05;
-                }
+                    (0.05, 0)
+                };
 
                 let xx = ((x - xmin) / block) as usize;
                 let yy = ((y - ymin) / block) as usize;
+                let mut hit = SecondHit {
+                    cell: (xx, yy),
+                    first: u32::from(r5 == 1),
+                    ug_cell: (
+                        ((x - xmin) / block / (step as f64)) as usize,
+                        ((y - ymin) / block / (step as f64)) as usize,
+                    ),
+                    ugg,
+                    ug,
+                    ground: 0,
+                    green: None,
+                    high: 0,
+                };
                 if r3 == 2 || greenground >= hh {
                     if r4 == 1 && r5 == 1 {
-                        ghit[(xx, yy)] += firstandlastreturnasground;
+                        hit.ground = firstandlastreturnasground;
                     } else {
-                        ghit[(xx, yy)] += 1;
+                        hit.ground = 1;
                     }
                 } else {
                     let mut last = 1.0;
@@ -446,20 +532,35 @@ fn makevege_impl(
                     } in config.zones.iter()
                     {
                         if hh >= low && hh < high && top_val - thelele < roof {
-                            greenhit[(xx, yy)] += (factor * last) as f32;
+                            hit.green = Some((factor * last) as f32);
                             break;
                         }
                     }
 
                     if greenhigh < hh {
-                        highit[(xx, yy)] += 1;
+                        hit.high = 1;
                     }
                 }
-            }
-
-            i += 1;
-        })?;
-        Ok(())
+                Some(hit)
+            },
+            |hit| {
+                let Some(hit) = hit else {
+                    return;
+                };
+                firsthit[hit.cell] += hit.first;
+                let ug_entry = &mut ug[hit.ug_cell];
+                if hit.ug > 0 {
+                    ug_entry.ug += hit.ug;
+                } else {
+                    ug_entry.ugg += hit.ugg;
+                }
+                ghit[hit.cell] += hit.ground;
+                if let Some(green) = hit.green {
+                    greenhit[hit.cell] += green;
+                }
+                highit[hit.cell] += hit.high;
+            },
+        )
     };
     if let Some(cells) = water_cells {
         let (written, scanned) = beside(move || write_water_cells(fs, tmpfolder, cells), scan_rest);
@@ -905,7 +1006,7 @@ mod tests {
     use super::*;
     use crate::io::fs::memory::MemoryFileSystem;
     use crate::io::xyz::{XyzInternalWriter, XyzRecord};
-    use std::io::BufRead;
+    use std::io::{BufRead, Read};
     use std::sync::OnceLock;
 
     #[test]
@@ -999,6 +1100,94 @@ mod tests {
                 combined,
                 fs.read_to_string(folder.join("water.txt")).unwrap()
             );
+        }
+    }
+
+    #[test]
+    fn outputs_do_not_depend_on_the_thread_count() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move |range: f64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64 * range
+        };
+        let mut grid = Vec2D::new(60, 45, 0.0);
+        for x in 0..60 {
+            for y in 0..45 {
+                grid[(x, y)] = (x as f64 * 0.3).sin() * 4.0 + y as f64 * 0.1;
+            }
+        }
+        let heightmap = HeightMap {
+            xoffset: 0.0,
+            yoffset: 0.0,
+            scale: 2.0,
+            grid,
+        };
+        let records: Vec<_> = (0..30_000)
+            .map(|_| {
+                let (x, y) = (next(119.9), next(89.9));
+                let returns = 1 + next(3.0) as u8;
+                XyzRecord {
+                    x,
+                    y,
+                    z: (heightmap.interpolate(x, y) + next(12.0) - 0.5) as f32,
+                    classification: [1, 2, 3, 9][next(4.0) as usize],
+                    number_of_returns: returns,
+                    return_number: 1 + next(returns as f64) as u8,
+                    ..Default::default()
+                }
+            })
+            .collect();
+
+        let run = |threads: usize, vegethin: u32, from_file: bool| {
+            let mut config = Config::load_or_create_default().unwrap();
+            config.vegeonly = false;
+            config.vector_output = false;
+            config.vege_bitmode = true;
+            config.water_class = 9;
+            config.vegethin = vegethin;
+            let fs = MemoryFileSystem::new();
+            let folder = Path::new("threads-test");
+            fs.create_dir_all(folder).unwrap();
+            heightmap.to_file(&fs, folder.join("xyz2.hmap")).unwrap();
+            let mut writer =
+                XyzInternalWriter::new(fs.create(folder.join("xyztemp.xyz.bin")).unwrap());
+            writer.write_records(&records).unwrap();
+            drop(writer.finish().unwrap());
+            let points = (!from_file).then_some(PointRecords::Slice(&records));
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(|| makevege_with_water(&fs, &config, folder, None, points).unwrap());
+            let mut files: Vec<_> = fs
+                .list(folder)
+                .unwrap()
+                .into_iter()
+                .map(|path| {
+                    let mut bytes = Vec::new();
+                    fs.open(&path).unwrap().read_to_end(&mut bytes).unwrap();
+                    (path, bytes)
+                })
+                .collect();
+            files.sort();
+            files
+        };
+        for vegethin in [0, 3] {
+            let expected = run(1, vegethin, true);
+            assert!(expected.iter().any(|(path, _)| path.ends_with("water.txt")));
+            assert!(
+                expected
+                    .iter()
+                    .any(|(path, _)| path.ends_with("undergrowth_bit.png"))
+            );
+            for (threads, from_file) in [(4, true), (4, false), (3, false)] {
+                assert!(
+                    run(threads, vegethin, from_file) == expected,
+                    "{threads} threads, vegethin {vegethin}, from file {from_file}"
+                );
+            }
         }
     }
 

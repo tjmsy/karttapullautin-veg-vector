@@ -62,12 +62,16 @@ impl<'a> PointRecords<'a> {
         }
     }
 
-    pub(crate) fn iter(self) -> impl Iterator<Item = &'a XyzRecord> {
+    pub(crate) fn slices(self) -> impl Iterator<Item = &'a [XyzRecord]> {
         let (slice, chunks) = match self {
-            Self::Slice(points) => (points, &[][..]),
-            Self::Chunks(chunks) => (&[][..], chunks),
+            Self::Slice(points) => (Some(points), &[][..]),
+            Self::Chunks(chunks) => (None, chunks),
         };
-        slice.iter().chain(chunks.iter().flatten())
+        slice.into_iter().chain(chunks.iter().map(Vec::as_slice))
+    }
+
+    pub(crate) fn iter(self) -> impl Iterator<Item = &'a XyzRecord> {
+        self.slices().flatten()
     }
 }
 
