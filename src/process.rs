@@ -194,6 +194,9 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Sync + Clone + 'static>
         handles.push(handle);
     }
 
+    let mut direct_tiles = 0;
+    let mut spilled_tiles = 0;
+    let mut spilled_payload_bytes = 0;
     let extraction_result = (|| -> anyhow::Result<()> {
         let mut planner = plan.extract_once_planner();
 
@@ -490,6 +493,15 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Sync + Clone + 'static>
                         let in_memory = points.is_some();
                         let finalize_time = finalize_started.map(|started| started.elapsed());
                         let bounds = bounds_by_tile.remove(&tile).unwrap_or_default();
+                        let payload_bytes = bounds.count as u64 * size_of::<XyzRecord>() as u64;
+                        if point_budget.is_some() {
+                            if in_memory {
+                                direct_tiles += 1;
+                            } else {
+                                spilled_tiles += 1;
+                                spilled_payload_bytes += payload_bytes;
+                            }
+                        }
                         let staging_bytes = (profile_extract && !in_memory)
                             .then(|| fs.file_size(&plan.get_input_file(tile).staging_path))
                             .transpose()?;
@@ -503,7 +515,6 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Sync + Clone + 'static>
                             points,
                         });
                         if let Some(started) = finalize_started {
-                            let payload_bytes = bounds.count as u64 * size_of::<XyzRecord>() as u64;
                             debug!(
                                 "[extract profile] staged_tile={tile:?} bytes={} finalize={:.3?} queue_wait={:.3?} total={:.3?}",
                                 staging_bytes.unwrap_or_default(),
@@ -554,6 +565,13 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Sync + Clone + 'static>
     // cleanup extracted shapefiles
     fs.remove_dir_all(&shapefiletmpdir)
         .context("Could not remove temporary shapefile folder")?;
+    if let Some(budget) = point_budget {
+        info!(
+            "[point handoff] budget_bytes={} peak_reserved_bytes={} direct_tiles={direct_tiles} spilled_tiles={spilled_tiles} spilled_payload_bytes={spilled_payload_bytes}",
+            config.batch_point_memory_bytes,
+            budget.peak_reserved_bytes(),
+        );
+    }
     Ok(())
 }
 

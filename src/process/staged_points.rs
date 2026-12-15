@@ -9,6 +9,7 @@ use crate::io::xyz::{PointRecords, XyzInternalWriter, XyzRecord};
 pub(super) struct PointBudget {
     limit: usize,
     used: AtomicUsize,
+    peak: AtomicUsize,
 }
 
 impl PointBudget {
@@ -16,15 +17,25 @@ impl PointBudget {
         Self {
             limit,
             used: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
         }
     }
 
     fn claim(&self, bytes: usize) -> bool {
-        self.used
-            .fetch_update(Relaxed, Relaxed, |used| {
-                used.checked_add(bytes).filter(|total| *total <= self.limit)
-            })
-            .is_ok()
+        let Ok(previous) = self.used.fetch_update(Relaxed, Relaxed, |used| {
+            used.checked_add(bytes).filter(|total| *total <= self.limit)
+        }) else {
+            return false;
+        };
+        let reserved = previous + bytes;
+        if reserved > self.peak.load(Relaxed) {
+            self.peak.fetch_max(reserved, Relaxed);
+        }
+        true
+    }
+
+    pub(super) fn peak_reserved_bytes(&self) -> usize {
+        self.peak.load(Relaxed)
     }
 }
 
@@ -169,5 +180,6 @@ mod tests {
         assert!(reader.next_chunk().unwrap().is_none());
         drop(cloud);
         assert_eq!(budget.used.load(Relaxed), 0);
+        assert_eq!(budget.peak_reserved_bytes(), 5 * bytes);
     }
 }
