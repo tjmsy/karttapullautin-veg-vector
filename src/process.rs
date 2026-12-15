@@ -755,16 +755,51 @@ impl ReusedPoints {
         }
     }
 
-    fn push(&mut self, record: XyzRecord) {
+    /// Keep the record, or report that the cloud no longer fits in memory.
+    /// The points stored so far stay available either way.
+    fn push(&mut self, record: XyzRecord) -> bool {
         let Some(points) = &mut self.points else {
-            return;
+            return false;
         };
+        if points.len() == points.capacity()
+            && contours::reusable_point_capacity((points.len() as u64).saturating_add(1)).is_none()
+        {
+            return false;
+        }
         let next = (points.len() as u64).saturating_add(1);
         if contours::reusable_point_capacity(next).is_none() {
-            self.points = None;
-            return;
+            return false;
         }
         points.push(record);
+        true
+    }
+
+    fn points(&self) -> Option<&[XyzRecord]> {
+        self.points.as_deref()
+    }
+
+    /// Keep the record, or append it to the temporary cloud once the copy no
+    /// longer fits in memory. The points stored so far are written out first.
+    fn store<W: std::io::Write + std::io::Seek>(
+        &mut self,
+        record: XyzRecord,
+        writer: &mut Option<XyzInternalWriter<W>>,
+        open: impl FnOnce() -> std::io::Result<W>,
+    ) -> std::io::Result<()> {
+        if !self.push(record) {
+            let writer = match writer.as_mut() {
+                Some(writer) => writer,
+                None => {
+                    let mut opened = XyzInternalWriter::new(open()?);
+                    if let Some(points) = self.points() {
+                        opened.write_records(points)?;
+                    }
+                    writer.insert(opened)
+                }
+            };
+            writer.write_records(&[record])?;
+        }
+        Ok(())
     }
 
     fn into_vec(self) -> Option<Vec<XyzRecord>> {
@@ -865,6 +900,9 @@ fn process_tile_inner(
     // When the copy fits, later stages reuse those points and skip that read.
     let mut converted_bounds = None;
     let mut reused_points = ReusedPoints::new();
+    // Points kept in memory never need the temporary cloud. The file is opened
+    // on the first point that no longer fits.
+    let mut cloud_writer: Option<XyzInternalWriter<_>> = None;
 
     if staged_points.is_some() {
         debug!("Using directly staged points");
@@ -874,8 +912,6 @@ fn process_tile_inner(
 
         info!("Converting points from .xyz to internal binary format");
 
-        debug!("Writing records to {:?}", target_file);
-        let mut writer = XyzInternalWriter::new(fs.create(&target_file)?);
         let mut line_number = 0usize;
         read_lines_no_alloc(fs, input_file, |line| {
             line_number += 1;
@@ -885,13 +921,11 @@ fn process_tile_inner(
                         .get_or_insert_with(contours::PointBounds::default)
                         .add(record.x, record.y, record.z);
                 }
-                reused_points.push(record);
-                writer.write_records(&[record])?;
+                reused_points.store(record, &mut cloud_writer, || fs.create(&target_file))?;
             }
             Ok(())
         })
         .with_context(|| format!("reading XYZ input {}", input_file.display()))?;
-        writer.finish()?;
     } else if filename.ends_with(".laz") || filename.ends_with(".las") {
         info!("Converting points from .laz/laz to internal binary format");
         let &Config {
@@ -924,9 +958,6 @@ fn process_tile_inner(
         };
         reused_points.reserve(expected_points);
 
-        debug!("Writing records to {:?}", target_file);
-        let mut writer = XyzInternalWriter::new(fs.create(&target_file)?);
-
         let mut records = Vec::with_capacity(LAZ_BUFFER_SIZE);
         let mut pd = PointDataBuilder::new().for_header(reader.header()).build();
         loop {
@@ -956,20 +987,21 @@ fn process_tile_inner(
                         return_number: pt_return_number,
                         ..Default::default()
                     };
-                    if bounds.is_none() {
-                        converted_bounds
-                            .get_or_insert_with(contours::PointBounds::default)
-                            .add(record.x, record.y, record.z);
-                    }
-                    reused_points.push(record);
                     records.push(record);
                 }
             }
 
-            // write all at once
-            writer.write_records(&records)?;
+            for &record in &records {
+                if bounds.is_none() {
+                    converted_bounds
+                        .get_or_insert_with(contours::PointBounds::default)
+                        .add(record.x, record.y, record.z);
+                }
+                reused_points
+                    .store(record, &mut cloud_writer, || fs.create(&target_file))
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            }
         }
-        writer.finish()?;
     } else if filename.ends_with(".xyz.bin") {
         if prepared_in_place {
             anyhow::ensure!(input_file == target_file, "prepared input path mismatch");
@@ -993,6 +1025,9 @@ fn process_tile_inner(
             "Unsupported input file: {}",
             input_file.display()
         ));
+    }
+    if let Some(mut writer) = cloud_writer {
+        writer.finish()?;
     }
 
     // The original sheet is not read again. A prepared cloud is the target file itself.
@@ -1762,7 +1797,8 @@ mod tests {
         process_tile(&fs, &config, &String::new(), Path::new("temp"), input, true).unwrap();
 
         assert!(!fs.exists(input));
-        assert!(fs.exists(Path::new("temp/xyztemp.xyz.bin")));
+        // The three points fit in memory, so nothing is written even when temp files are kept.
+        assert!(!fs.exists(Path::new("temp/xyztemp.xyz.bin")));
         assert!(fs.exists(Path::new("temp/vegetation.png")));
 
         config.savetempfiles = false;
@@ -1776,6 +1812,68 @@ mod tests {
         assert!(!fs.exists(Path::new("temp/xyztemp.xyz.bin")));
         assert!(fs.exists(Path::new("temp/vegetation.png")));
         assert!(fs.exists(Path::new("temp/water.txt")));
+    }
+
+    #[test]
+    fn a_cloud_within_the_reuse_limit_is_never_written_out() {
+        use crate::config::Config;
+        use crate::contours::REUSABLE_POINT_MAX_BYTES;
+        use crate::io::xyz::{XyzInternalReader, XyzRecord};
+
+        let within = (REUSABLE_POINT_MAX_BYTES / size_of::<XyzRecord>() as u64) as usize;
+        let points: Vec<u8> = (0..within)
+            .flat_map(|i| {
+                format!(
+                    "{} {} 1.5 2 1 1\n",
+                    (i % 1000) as f64 * 0.1,
+                    (i / 1000) as f64 * 0.1
+                )
+                .into_bytes()
+            })
+            .collect();
+        let mut config = Config::load_or_create_default().unwrap();
+        config.vegeonly = true;
+        config.vector_output = true;
+        config.savetempfiles = true;
+        let fs = MemoryFileSystem::new();
+        let input = Path::new("sheet.xyz");
+        fs.create(input).unwrap().write_all(&points).unwrap();
+
+        process_tile(&fs, &config, &String::new(), Path::new("temp"), input, true).unwrap();
+
+        assert!(
+            !fs.exists(Path::new("temp/xyztemp.xyz.bin")),
+            "a cloud that fits in memory needs no temporary file"
+        );
+
+        let over: Vec<u8> = (0..=within)
+            .flat_map(|i| {
+                format!(
+                    "{} {} 1.5 2 1 1\n",
+                    (i % 1000) as f64 * 0.1,
+                    (i / 1000) as f64 * 0.1
+                )
+                .into_bytes()
+            })
+            .collect();
+        fs.create(input).unwrap().write_all(&over).unwrap();
+        process_tile(&fs, &config, &String::new(), Path::new("temp"), input, true).unwrap();
+
+        let mut reader =
+            XyzInternalReader::new(fs.open(Path::new("temp/xyztemp.xyz.bin")).unwrap()).unwrap();
+        let mut count = 0usize;
+        let mut previous = f64::MIN;
+        while let Some(chunk) = reader.next_chunk().unwrap() {
+            for XyzRecord { y, .. } in chunk {
+                assert!(
+                    *y + 1e-9 >= previous,
+                    "spilled points must keep their input order"
+                );
+                previous = *y;
+                count += 1;
+            }
+        }
+        assert_eq!(count, within + 1);
     }
 
     #[test]
