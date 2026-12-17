@@ -75,7 +75,7 @@ impl PointBounds {
     pub(crate) fn validate_expected(
         self,
         expected: &Rect,
-        scale: f64,
+        config: &Config,
         input: &Path,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -95,16 +95,14 @@ impl PointBounds {
             .max(self.xmax - expected.maxx)
             .max(expected.miny - self.ymin)
             .max(self.ymax - expected.maxy);
-        // Allow minor metadata discrepancies in processing coordinate units. The
-        // actual dimensions still go through the raster limits before allocation.
-        const HEADER_WARNING_MARGIN: f64 = 1.0;
-        if overrun <= HEADER_WARNING_MARGIN {
+        if overrun <= config.las_header_warning_tolerance {
             log::warn!(
                 "{}: point cloud XY bounds {actual:?} outside expected LAS bounds {expected:?} by {overrun:.6} coordinate units",
                 input.display()
             );
             return Ok(());
         }
+        let scale = 2.0 * config.scalefactor;
         let request = ground_grid(scale, &actual).and_then(|(_, _, size)| {
             let (cells, bytes) = size.estimate(GROUND_BYTES_PER_CELL)?;
             Ok(format!(

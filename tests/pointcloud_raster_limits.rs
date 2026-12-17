@@ -109,11 +109,22 @@ fn outlier_with_normal_header_is_rejected_in_single_and_batch_modes() {
         assert!(stderr.contains("12024012 estimated bytes"), "{stderr}");
     }
     assert!(!single.0.join("temp/vegetation.png").exists());
+    // A permissive metadata tolerance still leaves the independent raster limit in force.
+    assert_rejected(
+        single.run(
+            "las_header_warning_tolerance=5000\nraster_max_mib=1\n",
+            &["sheet.las"],
+        ),
+        "heightmap raster 1001 x 1001",
+    );
+    assert!(!single.0.join("temp/vegetation.png").exists());
 
     for budget in [0, 16] {
         let batch = RunDirectory::new(&format!("batch-{budget}"));
         let source = batch.0.join("input/sheet.las");
-        let settings = format!("batch=1\nsavetempfolders=1\nbatch_point_memory_mib={budget}\n");
+        let settings = format!(
+            "batch=1\nsavetempfolders=1\nbatch_point_memory_mib={budget}\nlas_header_warning_tolerance=2.0\n"
+        );
         write_cloud(&source, true);
         let stderr = assert_rejected(batch.run(&settings, &[]), "outside expected LAS bounds");
         assert!(stderr.contains("sheet.las"), "{stderr}");
@@ -231,6 +242,23 @@ fn minor_header_discrepancy_logs_warning_and_produces_same_vegetation() {
     assert!(output.status.success(), "{stderr}");
     assert!(
         stderr.contains("WARN") && stderr.contains("outside expected LAS bounds"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(&image).unwrap(), original);
+
+    assert_rejected(
+        single.run("las_header_warning_tolerance=0\n", &["sheet.las"]),
+        "outside expected LAS bounds",
+    );
+    set_header_maxima(&source, 48.0, 60.0);
+    assert_rejected(
+        single.run("", &["sheet.las"]),
+        "outside expected LAS bounds",
+    );
+    let output = single.run("las_header_warning_tolerance=2.0\n", &["sheet.las"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stderr.contains("WARN"),
         "{stderr}"
     );
     assert_eq!(fs::read(&image).unwrap(), original);

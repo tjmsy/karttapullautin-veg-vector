@@ -9,6 +9,7 @@ pub struct Config {
     /// Number of threads used to route one decoded point chunk to its dependent tiles.
     pub extract_threads: usize,
     pub batch_point_memory_bytes: usize,
+    pub las_header_warning_tolerance: f64,
     pub raster_max_extent: f64,
     pub raster_max_dimension: usize,
     pub raster_max_bytes: u64,
@@ -260,6 +261,11 @@ impl Config {
         let batch_point_memory_bytes = parse_typed(gs, "batch_point_memory_mib", 0usize)?
             .checked_mul(1024 * 1024)
             .ok_or("Value of `batch_point_memory_mib` is too large")?;
+        let las_header_warning_tolerance: f64 =
+            parse_typed(gs, "las_header_warning_tolerance", 1.0)?;
+        if !las_header_warning_tolerance.is_finite() || las_header_warning_tolerance < 0.0 {
+            return Err("`las_header_warning_tolerance` must be finite and non-negative".into());
+        }
         let raster_max_extent: f64 = parse_typed(gs, "raster_max_extent", 25_000.0)?;
         let raster_max_dimension: usize = parse_typed(gs, "raster_max_dimension", 65_536)?;
         let raster_max_bytes = parse_typed(gs, "raster_max_mib", 512u64)?
@@ -478,6 +484,7 @@ impl Config {
             processes,
             extract_threads,
             batch_point_memory_bytes,
+            las_header_warning_tolerance,
             raster_max_extent,
             raster_max_dimension,
             raster_max_bytes,
@@ -587,6 +594,9 @@ mod test {
             ("processes", "two"),
             ("scalefactor", "invalid"),
             ("scalefactor", "NaN"),
+            ("las_header_warning_tolerance", "-1"),
+            ("las_header_warning_tolerance", "NaN"),
+            ("las_header_warning_tolerance", "inf"),
             ("raster_max_extent", "NaN"),
             ("raster_max_dimension", "0"),
             ("raster_max_mib", "0"),
@@ -658,9 +668,15 @@ mod test {
         let config_text = template
             .lines()
             .filter(|line| {
-                !["processes", "savetempfiles", "savetempfolders", "batch"]
-                    .iter()
-                    .any(|key| line.starts_with(&format!("{key}=")))
+                ![
+                    "processes",
+                    "savetempfiles",
+                    "savetempfolders",
+                    "batch",
+                    "las_header_warning_tolerance",
+                ]
+                .iter()
+                .any(|key| line.starts_with(&format!("{key}=")))
             })
             .collect::<Vec<_>>()
             .join("\n");
@@ -672,6 +688,7 @@ mod test {
 
         let config = Config::from_file(&path).unwrap();
         assert_eq!(config.processes, 2);
+        assert_eq!(config.las_header_warning_tolerance, 1.0);
         assert!(!config.savetempfiles);
         assert!(!config.savetempfolders);
         assert!(!config.batch);

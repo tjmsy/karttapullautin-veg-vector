@@ -1095,7 +1095,7 @@ fn process_tile_inner(
 
     let point_bounds = bounds.or(converted_bounds);
     if let (Some(actual), Some(expected)) = (point_bounds, expected_bounds) {
-        actual.validate_expected(&expected, 2.0 * scalefactor, input_file)?;
+        actual.validate_expected(&expected, config, input_file)?;
     }
     let retained = reused_points.into_vec();
     let cloud = staged_points.or_else(|| retained.as_deref().map(PointRecords::Slice));
@@ -1502,7 +1502,7 @@ pub fn batch_process<T: Into<PreparedTile>>(
                         TILE_EXTRACTION_PADDING_M,
                         file_to_process.header.xy_quantization,
                     );
-                    bounds.validate_expected(&expected, 2.0 * scalefactor, infile)?;
+                    bounds.validate_expected(&expected, conf, infile)?;
                 }
 
                 // Use header-derived dimensions to reject impossible crops before writing outputs.
