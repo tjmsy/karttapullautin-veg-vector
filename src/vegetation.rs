@@ -423,14 +423,34 @@ fn makevege_impl(
     })
     .estimate(8)?;
     // Two indexed layers coexist with the classification grids during drawing.
-    // Filtering may hold four indexed layers, and bit mode can hold five bytes per pixel.
+    // Each active median filter can hold one additional image while it runs.
+    let green_filters = [config.med, config.med2];
+    let yellow_filters = if config.proceed_yellows {
+        green_filters
+    } else {
+        [config.medyellow, 0]
+    };
+    let green_filter_active = green_filters.iter().any(|&size| size > 1);
+    let yellow_filter_active = yellow_filters.iter().any(|&size| size > 1);
+    let filter_buffers = if cfg!(target_family = "wasm") {
+        u128::from(green_filter_active || yellow_filter_active)
+    } else {
+        u128::from(green_filter_active) + u128::from(yellow_filter_active)
+    };
     let drawing_bytes = block_bytes as u128 + yellow_bytes as u128 + 2 * image_bytes as u128;
     // The first pass holds the canopy (8 of the 24 bytes per block cell) and water counts.
     let first_pass_bytes = u128::from(block_bytes / 3) + u128::from(yellow_bytes) + u128::from(water_bytes);
-    let filtering_bytes = (if vege_bitmode { 5 } else { 4 }) * image_bytes as u128;
+    let filtering_bytes = (2 + filter_buffers) * u128::from(image_bytes);
+    // The two indexed layers coexist with a grayscale and a grayscale-alpha image.
+    let bit_image_bytes = if vege_bitmode {
+        5 * u128::from(image_bytes)
+    } else {
+        0
+    };
     let undergrowth_image_bytes = ug_image_bytes as u128 + image_bytes as u128;
     let peak_bytes = drawing_bytes
         .max(filtering_bytes)
+        .max(bit_image_bytes)
         .max(undergrowth_image_bytes)
         .max(first_pass_bytes)
         + undergrowth_bytes as u128
@@ -783,35 +803,19 @@ fn makevege_impl(
     // drop all used resources to free memory early
     drop((top, firsthit, ghit, greenhit, highit, yhit, noyhit));
 
-    let proceed_yellows: bool = config.proceed_yellows;
-    let med: u32 = config.med;
-    let med2 = config.med2;
-    let medyellow = config.medyellow;
-
     // The histogram inside one median filter is sequential. The two images are not.
-    let filter_greens = |mut image: PalettedImage| {
-        if med > 1 {
-            image = image.median_filter(med / 2, med / 2);
-        }
-        if med2 > 1 {
-            image = image.median_filter(med2 / 2, med2 / 2);
+    let filter = |mut image: PalettedImage, sizes: [u32; 2]| {
+        for size in sizes {
+            if size > 1 {
+                image = image.median_filter(size / 2, size / 2);
+            }
         }
         image
     };
-    let filter_yellow = |mut image: PalettedImage| {
-        if proceed_yellows {
-            if med > 1 {
-                image = image.median_filter(med / 2, med / 2);
-            }
-            if med2 > 1 {
-                image = image.median_filter(med2 / 2, med2 / 2);
-            }
-        } else if medyellow > 1 {
-            image = image.median_filter(medyellow / 2, medyellow / 2);
-        }
-        image
-    };
-    let (mut imggr1, imgye2) = beside(move || filter_greens(imggr1), move || filter_yellow(imgye2));
+    let (mut imggr1, imgye2) = beside(
+        move || filter(imggr1, green_filters),
+        move || filter(imgye2, yellow_filters),
+    );
 
     let keep_layer_files = !vegetation_temp_is_reduced(config);
     if keep_layer_files {

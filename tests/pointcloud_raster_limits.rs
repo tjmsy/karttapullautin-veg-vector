@@ -19,13 +19,18 @@ impl RunDirectory {
     }
 
     fn run(&self, settings: &str, args: &[&str]) -> Output {
+        self.run_mode("vegeonly=1\nvector_output=1\n", settings, args)
+    }
+
+    fn run_mode(&self, mode: &str, settings: &str, args: &[&str]) -> Output {
         fs::write(
             self.0.join("pullauta.ini"),
-            format!("vegeonly=1\nvector_output=1\nprocesses=1\nlazfolder=input\n{settings}"),
+            format!("{mode}processes=1\nlazfolder=input\n{settings}"),
         )
         .unwrap();
         Command::new(env!("CARGO_BIN_EXE_pullauta"))
             .current_dir(&self.0)
+            .env("RUST_LOG", "warn")
             .args(args)
             .output()
             .unwrap()
@@ -75,8 +80,12 @@ fn write_cloud(path: &Path, outlier: bool) {
 }
 
 fn set_header_maxima(path: &Path, max_x: f64, max_y: f64) {
+    write_header_coordinates(path, &[(179, max_x), (195, max_y)]);
+}
+
+fn write_header_coordinates(path: &Path, coordinates: &[(u64, f64)]) {
     let mut file = fs::OpenOptions::new().write(true).open(path).unwrap();
-    for (offset, value) in [(179, max_x), (195, max_y)] {
+    for &(offset, value) in coordinates {
         file.seek(SeekFrom::Start(offset)).unwrap();
         file.write_all(&value.to_le_bytes()).unwrap();
     }
@@ -166,4 +175,120 @@ fn heightmap_and_vegetation_limits_apply_at_their_own_resolutions() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(single.0.join("temp/vegetation.png").exists());
+}
+
+#[test]
+fn batch_targets_checks_operational_limits_only_for_targets_and_their_sources() {
+    let batch = RunDirectory::new("targeted-header");
+    let target = batch.0.join("input/target.las");
+    let unrelated = batch.0.join("input/unselected.las");
+    write_cloud(&target, false);
+    write_cloud(&unrelated, false);
+    fs::write(batch.0.join("targets.txt"), "target.las\n").unwrap();
+    write_header_coordinates(
+        &unrelated,
+        &[
+            (179, 126_001.0),
+            (187, 100_000.0),
+            (195, 126_001.0),
+            (203, 100_000.0),
+        ],
+    );
+    let settings = "batch=1\nsavetempfolders=1\n";
+    let output = batch.run(settings, &["batch-targets", "targets.txt"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(batch.0.join("temp_target_dir/vegetation.png").exists());
+    assert!(!batch.0.join("temp_unselected_dir").exists());
+
+    // Still reject an oversized source whose header overlaps the requested tile.
+    write_header_coordinates(
+        &unrelated,
+        &[(179, 26_001.0), (187, 0.0), (195, 26_001.0), (203, 0.0)],
+    );
+    let stderr = assert_rejected(
+        batch.run(settings, &["batch-targets", "targets.txt"]),
+        "exceeding the extent limit",
+    );
+    assert!(stderr.contains("unselected.las"), "{stderr}");
+}
+
+#[test]
+fn minor_header_discrepancy_logs_warning_and_produces_same_vegetation() {
+    let single = RunDirectory::new("minor-header-discrepancy");
+    let source = single.0.join("sheet.las");
+    write_cloud(&source, false);
+    assert!(single.run("", &["sheet.las"]).status.success());
+    let image = single.0.join("temp/vegetation.png");
+    let original = fs::read(&image).unwrap();
+    fs::remove_file(&image).unwrap();
+    set_header_maxima(&source, 49.98, 60.0);
+    let output = single.run("", &["sheet.las"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("WARN") && stderr.contains("outside expected LAS bounds"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(&image).unwrap(), original);
+}
+
+#[test]
+fn vegetation_budget_reflects_active_filters() {
+    let single = RunDirectory::new("vegetation-filters");
+    fs::write(
+        single.0.join("sheet.xyz"),
+        "10 20 10 2 1 1\n610 520 10 2 1 1\n",
+    )
+    .unwrap();
+    let base = "scalefactor=100\ngreendetectsize=1000\nraster_max_mib=3\n";
+    for filters in [
+        "medianboxsize=0\nyellowmedianboxsize=0\n",
+        "medianboxsize=3\nyellowmedianboxsize=0\n",
+    ] {
+        let output = single.run(&format!("{base}{filters}"), &["sheet.xyz"]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(single.0.join("temp/vegetation.png").exists());
+    }
+    assert_rejected(
+        single.run(
+            &format!("{base}medianboxsize=3\nyellowmedianboxsize=3\n"),
+            &["sheet.xyz"],
+        ),
+        "vegetation rasters exceed",
+    );
+}
+
+#[test]
+fn cliff_checks_image_and_combined_rasters_before_allocating_them() {
+    let single = RunDirectory::new("cliff-raster-budget");
+    fs::write(
+        single.0.join("sheet.xyz"),
+        "10 20 10 2 1 1\n810 820 10 2 1 1\n",
+    )
+    .unwrap();
+    let run = |limit| {
+        single.run_mode(
+            "cliffsonly=1\n",
+            &format!("scalefactor=25\nraster_max_mib={limit}\n"),
+            &["sheet.xyz"],
+        )
+    };
+    assert_rejected(run(1), "cliff RGB image raster 900 x 900");
+    assert_rejected(run(4), "cliff rasters exceed");
+    assert!(!single.0.join("temp/c2.png").exists());
+    let output = run(8);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(single.0.join("temp/c2.png").exists());
 }

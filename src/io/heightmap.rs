@@ -141,6 +141,19 @@ impl HeightMap {
         })
     }
 
+    /// Read elevations after the layout has already been read and checked.
+    pub(crate) fn read_grid<R: std::io::Read>(
+        reader: &mut R,
+        layout: HeightMapLayout,
+    ) -> std::io::Result<Self> {
+        Ok(Self {
+            xoffset: layout.xoffset,
+            yoffset: layout.yoffset,
+            scale: layout.scale,
+            grid: Vec2D::from_counted_bytes(reader, layout.width, layout.height)?,
+        })
+    }
+
     /// Helper for easily reading a HeightMap from a file
     pub fn from_file<P: AsRef<std::path::Path>>(
         fs: &impl FileSystem,
@@ -164,12 +177,7 @@ impl HeightMap {
 impl FromToBytes for HeightMap {
     fn from_bytes<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
         let layout = Self::read_layout(reader)?;
-        Ok(HeightMap {
-            xoffset: layout.xoffset,
-            yoffset: layout.yoffset,
-            scale: layout.scale,
-            grid: Vec2D::from_counted_bytes(reader, layout.width, layout.height)?,
-        })
+        Self::read_grid(reader, layout)
     }
 
     fn to_bytes<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {

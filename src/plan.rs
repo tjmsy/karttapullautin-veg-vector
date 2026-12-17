@@ -38,7 +38,6 @@ impl Plan {
         output_folder: &str,
         staging_folder: &Path,
         padding: f64,
-        max_extent: f64,
     ) -> anyhow::Result<Self> {
         // list all the files that we have to process
         let mut laz_files: Vec<PathBuf> = Vec::new();
@@ -71,13 +70,8 @@ impl Plan {
             let header: Header = header.into();
             header
                 .bounds
-                .validate(max_extent)
+                .validate(f64::MAX)
                 .with_context(|| format!("validating LAS header for {}", path.display()))?;
-            anyhow::ensure!(
-                header.xy_quantization.iter().all(|step| step.is_finite()),
-                "invalid LAS XY coordinate resolution for {}",
-                path.display()
-            );
             log::debug!(
                 "Reading file header: {:?} -> {:?}",
                 path.file_name(),
@@ -128,6 +122,37 @@ impl Plan {
 
     pub fn files_to_process(&self) -> &[InputFileIndex] {
         &self.files_to_process
+    }
+
+    /// Check operational limits on targets and the sources selected for their extraction.
+    pub(crate) fn validate_input_headers(&self, max_extent: f64) -> anyhow::Result<()> {
+        let mut required = vec![false; self.input_files.len()];
+        for (target, sources) in &self.mapping {
+            required[target.0] = true;
+            for source in sources {
+                required[source.0] = true;
+            }
+        }
+        for (input, required) in self.input_files.iter().zip(required) {
+            if !required {
+                continue;
+            }
+            input
+                .header
+                .bounds
+                .validate(max_extent)
+                .with_context(|| format!("validating LAS header for {}", input.path.display()))?;
+            anyhow::ensure!(
+                input
+                    .header
+                    .xy_quantization
+                    .iter()
+                    .all(|step| step.is_finite()),
+                "invalid LAS XY coordinate resolution for {}",
+                input.path.display()
+            );
+        }
+        Ok(())
     }
 
     /// Keep all LAS/LAZ sources available for extraction, but produce only the requested sheets.

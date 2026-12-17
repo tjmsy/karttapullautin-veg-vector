@@ -170,12 +170,13 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Sync + Clone + 'static>
         &config.batchoutfolder,
         staging_folder,
         padding,
-        config.raster_max_extent,
     )
     .context("creating plan")?;
     if let Some(targets) = targets {
         plan.retain_targets(targets)?;
     }
+    plan.validate_input_headers(config.raster_max_extent)
+        .context("checking batch inputs")?;
     drop(timing);
 
     if plan.files_to_process().is_empty() {
@@ -1094,7 +1095,7 @@ fn process_tile_inner(
 
     let point_bounds = bounds.or(converted_bounds);
     if let (Some(actual), Some(expected)) = (point_bounds, expected_bounds) {
-        actual.validate_expected(&expected, 2.0 * scalefactor)?;
+        actual.validate_expected(&expected, 2.0 * scalefactor, input_file)?;
     }
     let retained = reused_points.into_vec();
     let cloud = staged_points.or_else(|| retained.as_deref().map(PointRecords::Slice));
@@ -1501,7 +1502,7 @@ pub fn batch_process<T: Into<PreparedTile>>(
                         TILE_EXTRACTION_PADDING_M,
                         file_to_process.header.xy_quantization,
                     );
-                    bounds.validate_expected(&expected, 2.0 * scalefactor)?;
+                    bounds.validate_expected(&expected, 2.0 * scalefactor, infile)?;
                 }
 
                 // Use header-derived dimensions to reject impossible crops before writing outputs.

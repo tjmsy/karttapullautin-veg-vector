@@ -11,6 +11,7 @@ use crate::io::fs::FileSystem;
 use crate::io::heightmap::HeightMap;
 use crate::io::xyz::{XyzInternalReader, XyzRecord, visit_slice_or};
 use crate::palette::{BLACK_RGB, WHITE_RGB};
+use crate::raster_limits::RasterSize;
 use crate::vec2d::Vec2D;
 
 pub fn makecliffs(
@@ -46,25 +47,55 @@ pub(crate) fn makecliffs_with_points(
     }
 
     let heightmap_in = tmpfolder.join("xyz2.hmap");
-    let hmap = HeightMap::from_file(fs, &heightmap_in)?;
+    let mut reader = fs.open(&heightmap_in)?;
+    let layout = HeightMap::read_layout(&mut reader)?;
+    if !layout.scale.is_finite() || layout.scale <= 0.0 || layout.width == 0 || layout.height == 0 {
+        return Err(anyhow::anyhow!("invalid cliff heightmap layout {layout:?}").into());
+    }
 
     // in world coordinates
-    let xmax = hmap.maxx();
-    let ymax = hmap.maxy();
-    let xmin = hmap.minx();
-    let ymin = hmap.miny();
+    let xstart = layout.xoffset;
+    let ystart = layout.yoffset;
+    let size = layout.scale;
+    let xmax = xstart + size * layout.width as f64;
+    let ymax = ystart + size * layout.height as f64;
+    let image_size = RasterSize::from_dimensions(xmax - xstart, ymax - ystart)?;
+    let xmin = (xstart / 3.0).floor() * 3.0;
+    let ymin = (ystart / 3.0).floor() * 3.0;
+    let bucket_size = RasterSize::from_dimensions(
+        ((xmax - xmin) / 3.0).ceil() + 1.0,
+        ((ymax - ymin) / 3.0).ceil() + 1.0,
+    )?;
+    let image_bytes = image_size.validate(config, "cliff RGB image", 3)?;
+    let grid_bytes = RasterSize {
+        width: layout.width,
+        height: layout.height,
+    }
+    .validate(
+        config,
+        "cliff heightmap and steepness",
+        (2 * size_of::<f64>()) as u64,
+    )?;
+    let bucket_bytes = bucket_size.validate(
+        config,
+        "cliff 3 m buckets",
+        size_of::<Vec<(f64, f64, f64)>>() as u64,
+    )?;
+    let peak_bytes = u128::from(image_bytes) + u128::from(grid_bytes) + u128::from(bucket_bytes);
+    if peak_bytes > u128::from(config.raster_max_bytes) || peak_bytes > usize::MAX as u128 {
+        return Err(anyhow::anyhow!("cliff rasters exceed the {} byte limit ({peak_bytes} estimated concurrent bytes, RGB image {image_size:?}, heightmap {} x {}, 3 m buckets {bucket_size:?})", config.raster_max_bytes, layout.width, layout.height).into());
+    }
+    let (img_width, img_height) = (
+        u32::try_from(image_size.width)?,
+        u32::try_from(image_size.height)?,
+    );
+    let hmap = HeightMap::read_grid(&mut reader, layout)?;
+    drop(reader);
 
-    let xstart = hmap.xoffset;
-    let ystart = hmap.yoffset;
-    let size = hmap.scale;
+    let mut steepness = Vec2D::try_new(layout.width, layout.height, f64::NAN)?;
 
-    let sxmax = hmap.grid.width() - 1;
-    let symax = hmap.grid.height() - 1;
-
-    let mut steepness = Vec2D::new(sxmax + 1, symax + 1, f64::NAN);
-
-    for i in 3..sxmax - 4 {
-        for j in 3..symax - 4 {
+    for i in 3..layout.width.saturating_sub(5) {
+        for j in 3..layout.height.saturating_sub(5) {
             let mut low: f64 = f64::MAX;
             let mut high: f64 = f64::MIN;
             for ii in i - 3..i + 4 {
@@ -83,16 +114,13 @@ pub(crate) fn makecliffs_with_points(
         }
     }
 
-    let mut img = RgbImage::from_pixel((xmax - xmin) as u32, (ymax - ymin) as u32, WHITE_RGB);
+    let mut img = RgbImage::from_pixel(img_width, img_height, WHITE_RGB);
 
-    let xmin = (xmin / 3.0).floor() * 3.0;
-    let ymin = (ymin / 3.0).floor() * 3.0;
-
-    let mut list_alt = Vec2D::new(
-        (((xmax - xmin) / 3.0).ceil() + 1.0) as usize,
-        (((ymax - ymin) / 3.0).ceil() + 1.0) as usize,
+    let mut list_alt = Vec2D::try_new(
+        bucket_size.width,
+        bucket_size.height,
         Vec::<(f64, f64, f64)>::new(),
-    );
+    )?;
 
     let xyz_file_in = tmpfolder.join("xyztemp.xyz.bin");
 
@@ -287,11 +315,11 @@ pub(crate) fn makecliffs_with_points(
     // if we drop this already here, we can reuse the memory for the second list_alt
     drop(list_alt);
 
-    let mut list_alt = Vec2D::new(
-        (((xmax - xmin) / 3.0).ceil() + 1.0) as usize,
-        (((ymax - ymin) / 3.0).ceil() + 1.0) as usize,
+    let mut list_alt = Vec2D::try_new(
+        bucket_size.width,
+        bucket_size.height,
         Vec::<(f64, f64, f64)>::new(),
-    );
+    )?;
 
     for (x, y, h) in hmap.iter() {
         if cliff_thin == 1.0 || rng.sample(randdist) {
