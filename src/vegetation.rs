@@ -1,3 +1,4 @@
+use anyhow::Context;
 use image::{DynamicImage, GrayAlphaImage, GrayImage, Luma, LumaA};
 use imageproc::drawing::{draw_filled_circle_mut, draw_filled_rect_mut, draw_line_segment_mut};
 use imageproc::filter::median_filter;
@@ -16,6 +17,8 @@ use crate::io::fs::FileSystem;
 use crate::io::heightmap::HeightMap;
 use crate::io::xyz::{PointRecords, XyzInternalReader, XyzRecord};
 use crate::palette::{Palette, PaletteColorEnum, PalettedImage};
+use crate::plan::Rect as WorldRect;
+use crate::raster_limits::RasterSize;
 use crate::vec2d::Vec2D;
 
 /// Writes `water.txt`: for the 3 m cells that contain points of the water class, one line `x y water total` (cell indices counted
@@ -37,7 +40,7 @@ pub(crate) fn watercells_from(
 ) -> Result<(), Box<dyn Error>> {
     let (x0, y0) = vegetation_corner(fs, tmpfolder)?;
     let (columns, rows) = water_grid_from_png(fs, tmpfolder);
-    let mut counts = WaterCounts::new(columns, rows);
+    let mut counts = WaterCounts::new(WaterCounts::dense_grid(columns, rows));
     visit_points(fs, &tmpfolder.join("xyztemp.xyz.bin"), points.map(PointRecords::Slice), |record| {
         let (x, y) = water_cell(record.x, record.y, x0, y0);
         counts.add(x, y, record.classification == config.water_class);
@@ -235,28 +238,16 @@ struct WaterCounts {
 }
 
 impl WaterCounts {
-    fn new(columns: usize, rows: usize) -> Self {
-        let Some(width) = columns.checked_add(1) else {
-            return Self::overflow_only();
-        };
-        let Some(height) = rows.checked_add(1) else {
-            return Self::overflow_only();
-        };
-        let dense = width
-            .checked_mul(height)
-            .filter(|cells| *cells <= 4_000_000)
-            .map(|cells| vec![(0u32, 0u32); cells]);
-        Self {
-            dense,
-            width,
-            overflow: FxHashMap::default(),
-        }
+    fn dense_grid(columns: usize, rows: usize) -> Option<RasterSize> {
+        let width = columns.checked_add(1)?;
+        let height = rows.checked_add(1)?;
+        (width.checked_mul(height)? <= 4_000_000).then_some(RasterSize { width, height })
     }
 
-    fn overflow_only() -> Self {
+    fn new(grid: Option<RasterSize>) -> Self {
         Self {
-            dense: None,
-            width: 0,
+            dense: grid.map(|size| vec![(0, 0); size.width * size.height]),
+            width: grid.map_or(0, |size| size.width),
             overflow: FxHashMap::default(),
         }
     }
@@ -361,16 +352,102 @@ fn makevege_impl(
     // this mean (xmax - xmin).ceil() > (x - xmin).floor() is always true
     // for more detail why, check the xyz2heightmap function and the heightmap.rs file
 
-    // here we overlay two other grids on top of the heightmap, but with the same origin
-    let w_block = ((xmax - xmin) / block).ceil() as usize;
-    let h_block = ((ymax - ymin) / block).ceil() as usize;
+    let bounds = WorldRect::new(xmin, ymin, xmax, ymax);
+    bounds
+        .validate(config.raster_max_extent + 3.0 * hmap.scale)
+        .context("validating vegetation heightmap bounds")?;
+    if !block.is_finite() || block <= 0.0 {
+        return Err(anyhow::anyhow!("greendetectsize must be finite and positive").into());
+    }
+    let step: f32 = 6.0;
+    let vegetation_tiles_only =
+        config.vegeonly && config.vector_output && !config.savetempfiles && !vege_bitmode;
+    let grid = |spacing: f64| {
+        RasterSize::from_dimensions(
+            ((xmax - xmin) / spacing).ceil(),
+            ((ymax - ymin) / spacing).ceil(),
+        )
+    };
+    let check = |size: RasterSize, stage: &str, bytes_per_cell, spacing| {
+        size.validate(config, stage, bytes_per_cell)
+            .map_err(|error| {
+                anyhow::anyhow!("vegetation bounds {bounds:?}, grid spacing {spacing}: {error:#}")
+            })
+    };
+    let block_grid = grid(block)?;
+    let yellow_grid = grid(3.0)?;
+    let step_spacing = block * f64::from(step);
+    let undergrowth_grid = grid(step_spacing)?;
+    let block_bytes = check(block_grid, "vegetation block", 24, block)?;
+    let yellow_bytes = check(yellow_grid, "vegetation yellow", 8, 3.0)?;
+    let water_grid = collect_water
+        .then(|| WaterCounts::dense_grid(yellow_grid.width, yellow_grid.height))
+        .flatten();
+    let water_bytes = water_grid
+        .map(|grid| check(grid, "vegetation water", 8, 3.0))
+        .transpose()?
+        .unwrap_or(0);
+    let undergrowth_bytes = check(undergrowth_grid, "vegetation undergrowth", 8, step_spacing)?;
+    let world_width = block_grid.width as f64 * block;
+    let world_height = block_grid.height as f64 * block;
+    let image_size = RasterSize::from_dimensions(world_width, world_height)?;
+    let (img_width, img_height) = (
+        u32::try_from(image_size.width)?,
+        u32::try_from(image_size.height)?,
+    );
+    let image_bytes = check(image_size, "vegetation image", 1, 1.0)?;
+    let undergrowth_image_size = if vegetation_tiles_only {
+        RasterSize {
+            width: 0,
+            height: 0,
+        }
+    } else {
+        RasterSize::from_dimensions(
+            world_width * PX_PER_M / config.scalefactor,
+            world_height * PX_PER_M / config.scalefactor,
+        )?
+    };
+    let (ug_width, ug_height) = (
+        u32::try_from(undergrowth_image_size.width)?,
+        u32::try_from(undergrowth_image_size.height)?,
+    );
+    let ug_image_bytes = check(
+        undergrowth_image_size,
+        "undergrowth image",
+        1,
+        config.scalefactor / PX_PER_M,
+    )?;
+    let (_, heightmap_bytes) = (RasterSize {
+        width: xyz.width(),
+        height: xyz.height(),
+    })
+    .estimate(8)?;
+    // Two indexed layers coexist with the classification grids during drawing.
+    // Filtering may hold four indexed layers, and bit mode can hold five bytes per pixel.
+    let drawing_bytes = block_bytes as u128 + yellow_bytes as u128 + 2 * image_bytes as u128;
+    // The first pass holds the canopy (8 of the 24 bytes per block cell) and water counts.
+    let first_pass_bytes = u128::from(block_bytes / 3) + u128::from(yellow_bytes) + u128::from(water_bytes);
+    let filtering_bytes = (if vege_bitmode { 5 } else { 4 }) * image_bytes as u128;
+    let undergrowth_image_bytes = ug_image_bytes as u128 + image_bytes as u128;
+    let peak_bytes = drawing_bytes
+        .max(filtering_bytes)
+        .max(undergrowth_image_bytes)
+        .max(first_pass_bytes)
+        + undergrowth_bytes as u128
+        + heightmap_bytes as u128;
+    if peak_bytes > u128::from(config.raster_max_bytes) || peak_bytes > usize::MAX as u128 {
+        return Err(anyhow::anyhow!(
+            "vegetation rasters exceed the {} byte limit ({peak_bytes} estimated concurrent bytes, bounds {bounds:?}, block grid {block_grid:?}, 3 m grid {yellow_grid:?}, image {image_size:?}, undergrowth image {undergrowth_image_size:?})",
+            config.raster_max_bytes
+        ).into());
+    }
 
-    let w_3 = ((xmax - xmin) / 3.0).ceil() as usize;
-    let h_3 = ((ymax - ymin) / 3.0).ceil() as usize;
+    let (w_block, h_block) = (block_grid.width, block_grid.height);
+    let (w_3, h_3) = (yellow_grid.width, yellow_grid.height);
 
-    let mut top = Vec2D::new(w_block, h_block, 0.0); // block
-    let mut yhit = Vec2D::new(w_3, h_3, 0_u32); // 3.0
-    let mut noyhit = Vec2D::new(w_3, h_3, 0_u32); // 3.0
+    let mut top = Vec2D::try_new(w_block, h_block, 0.0)?;
+    let mut yhit = Vec2D::try_new(w_3, h_3, 0_u32)?;
+    let mut noyhit = Vec2D::try_new(w_3, h_3, 0_u32)?;
 
     let thinned = |i: usize| vegethin == 0 || ((i + 1) as u32).is_multiple_of(vegethin);
 
@@ -381,7 +458,7 @@ fn makevege_impl(
         yellow: u32,
         other: u32,
     }
-    let mut water_cells = collect_water.then(|| WaterCounts::new(w_3, h_3));
+    let mut water_cells = collect_water.then(|| WaterCounts::new(water_grid));
     apply_point_updates(
         fs,
         &xyz_file_in,
@@ -435,25 +512,21 @@ fn makevege_impl(
     // rebind the variables to be non-mut for the rest of the function
     let (top, yhit, noyhit) = (top, yhit, noyhit);
 
-    let mut firsthit = Vec2D::new(w_block, h_block, 0_u32); // block
-    let mut ghit = Vec2D::new(w_block, h_block, 0_u32); // block
-    let mut greenhit = Vec2D::new(w_block, h_block, 0_f32); // block
-    let mut highit = Vec2D::new(w_block, h_block, 0_u32); // block
-
-    let step: f32 = 6.0;
-
-    let w_block_step = ((xmax - xmin) / (block * step as f64)).ceil() as usize;
-    let h_block_step = ((ymax - ymin) / (block * step as f64)).ceil() as usize;
+    let mut firsthit = Vec2D::try_new(w_block, h_block, 0_u32)?;
+    let mut ghit = Vec2D::try_new(w_block, h_block, 0_u32)?;
+    let mut greenhit = Vec2D::try_new(w_block, h_block, 0_f32)?;
+    let mut highit = Vec2D::try_new(w_block, h_block, 0_u32)?;
 
     #[derive(Default, Clone)]
     struct UggItem {
         ugg: f32,
         ug: u32,
     }
-    let mut ug = Vec2D::new(w_block_step, h_block_step, UggItem::default()); // block / step
-    // Vector tiles only read vegetation.png, so this mode never draws the undergrowth grid.
-    let vegetation_tiles_only =
-        config.vegeonly && config.vector_output && !config.savetempfiles && !vege_bitmode;
+    let mut ug = Vec2D::try_new(
+        undergrowth_grid.width,
+        undergrowth_grid.height,
+        UggItem::default(),
+    )?;
 
     struct SecondHit {
         cell: (usize, usize),
@@ -576,9 +649,6 @@ fn makevege_impl(
     }
     // rebind the variables to be non-mut for the rest of the function
     let (firsthit, ug, ghit, greenhit, highit) = (firsthit, ug, ghit, greenhit, highit);
-
-    let img_width = (w_block as f64 * block) as u32;
-    let img_height = (h_block as f64 * block) as u32;
 
     // The images are georeferenced by their top-left corner (xmin, ymax), see the pgw files written below and
     // render.rs, which draws everything else relative to that corner. The grids above start at (xmin, ymin) and the
@@ -897,8 +967,8 @@ fn makevege_impl(
     let ww = w_block as f32 * bf32;
     let hh = hf32 * bf32;
     let mut imgug = PalettedImage::new(
-        (w_block as f64 * block * PX_PER_M / scalefactor) as u32,
-        (h_block as f64 * block * PX_PER_M / scalefactor) as u32,
+        ug_width,
+        ug_height,
         PaletteColorEnum::Transparent.to_color(),
     );
     let mut img_ug_bit = GrayImage::new(img_width, img_height);

@@ -38,6 +38,7 @@ impl Plan {
         output_folder: &str,
         staging_folder: &Path,
         padding: f64,
+        max_extent: f64,
     ) -> anyhow::Result<Self> {
         // list all the files that we have to process
         let mut laz_files: Vec<PathBuf> = Vec::new();
@@ -62,10 +63,21 @@ impl Plan {
                 .join(path.file_name().context("input filename")?)
                 .with_extension("xyz.bin");
 
-            let mut file = fs.open(&path).context("opening input file")?;
-            let header =
-                las::raw::Header::read_from(&mut file).context("reading input file header")?;
+            let mut file = fs
+                .open(&path)
+                .with_context(|| format!("opening {}", path.display()))?;
+            let header = las::raw::Header::read_from(&mut file)
+                .with_context(|| format!("reading LAS header for {}", path.display()))?;
             let header: Header = header.into();
+            header
+                .bounds
+                .validate(max_extent)
+                .with_context(|| format!("validating LAS header for {}", path.display()))?;
+            anyhow::ensure!(
+                header.xy_quantization.iter().all(|step| step.is_finite()),
+                "invalid LAS XY coordinate resolution for {}",
+                path.display()
+            );
             log::debug!(
                 "Reading file header: {:?} -> {:?}",
                 path.file_name(),
@@ -199,6 +211,7 @@ fn mapping_from_headers(
 #[derive(Debug)]
 pub struct Header {
     pub bounds: Rect,
+    pub xy_quantization: [f64; 2],
     #[allow(unused)]
     pub n_points: u32,
 }
@@ -207,6 +220,7 @@ impl From<las::raw::Header> for Header {
     fn from(value: las::raw::Header) -> Self {
         Self {
             bounds: Rect::new(value.min_x, value.min_y, value.max_x, value.max_y),
+            xy_quantization: [value.x_scale_factor.abs(), value.y_scale_factor.abs()],
             n_points: value.number_of_point_records,
         }
     }
@@ -360,6 +374,29 @@ impl Rect {
         }
     }
 
+    pub(crate) fn expected_points(&self, padding: f64, quantization: [f64; 2]) -> Self {
+        let margin = |min: f64, max: f64, step: f64| {
+            padding + step + 8.0 * f64::EPSILON * min.abs().max(max.abs())
+        };
+        let x = margin(self.minx, self.maxx, quantization[0]);
+        let y = margin(self.miny, self.maxy, quantization[1]);
+        Self::new(self.minx - x, self.miny - y, self.maxx + x, self.maxy + y)
+    }
+
+    pub(crate) fn validate(&self, max_extent: f64) -> anyhow::Result<()> {
+        let width = self.maxx - self.minx;
+        let height = self.maxy - self.miny;
+        anyhow::ensure!(
+            width.is_finite() && height.is_finite() && width >= 0.0 && height >= 0.0,
+            "invalid XY bounds {self:?}"
+        );
+        anyhow::ensure!(
+            width <= max_extent && height <= max_extent,
+            "XY bounds {self:?} span {width} x {height}, exceeding the extent limit {max_extent}"
+        );
+        Ok(())
+    }
+
     /// Check if this rectangle overlaps with another rectangle.
     pub fn overlaps(&self, other: &Rect) -> bool {
         other.maxx > self.minx
@@ -443,6 +480,7 @@ mod tests {
                 staging_path: PathBuf::from(format!("staging/{name}.xyz.bin")),
                 header: Header {
                     bounds: Rect::new(0.0, 0.0, 1.0, 1.0),
+                    xy_quantization: [0.001; 2],
                     n_points: 1,
                 },
             })

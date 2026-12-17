@@ -770,7 +770,8 @@ fn main() {
                 "process tile",
                 pullauta::process::process_tile(
                     &fs, &config, &thread, &tmpfolder, &input, norender,
-                ),
+                )
+                .map_err(|error| format!("{error:#}")),
             );
             cli_result("process tile", save_memory_tile(&fs, &thread, &tmpfolder));
         } else {
@@ -783,7 +784,8 @@ fn main() {
                     &tmpfolder,
                     Path::new(&command),
                     norender,
-                ),
+                )
+                .map_err(|error| format!("{error:#}")),
             );
         }
     }

@@ -9,6 +9,9 @@ pub struct Config {
     /// Number of threads used to route one decoded point chunk to its dependent tiles.
     pub extract_threads: usize,
     pub batch_point_memory_bytes: usize,
+    pub raster_max_extent: f64,
+    pub raster_max_dimension: usize,
+    pub raster_max_bytes: u64,
 
     /// If true, use parallel decompression for LAZ files.
     pub laz_parallel: bool,
@@ -257,6 +260,20 @@ impl Config {
         let batch_point_memory_bytes = parse_typed(gs, "batch_point_memory_mib", 0usize)?
             .checked_mul(1024 * 1024)
             .ok_or("Value of `batch_point_memory_mib` is too large")?;
+        let raster_max_extent: f64 = parse_typed(gs, "raster_max_extent", 25_000.0)?;
+        let raster_max_dimension: usize = parse_typed(gs, "raster_max_dimension", 65_536)?;
+        let raster_max_bytes = parse_typed(gs, "raster_max_mib", 512u64)?
+            .checked_mul(1024 * 1024)
+            .ok_or("Value of `raster_max_mib` is too large")?;
+        if !raster_max_extent.is_finite() || raster_max_extent <= 0.0 {
+            return Err("`raster_max_extent` must be finite and positive".into());
+        }
+        if raster_max_dimension == 0 {
+            return Err("`raster_max_dimension` must be positive".into());
+        }
+        if raster_max_bytes == 0 {
+            return Err("`raster_max_mib` must be positive".into());
+        }
         let experimental_use_in_memory_fs: bool =
             parse_bool(gs, "experimental_use_in_memory_fs", false)?;
         if batch_point_memory_bytes > 0 && experimental_use_in_memory_fs {
@@ -461,6 +478,9 @@ impl Config {
             processes,
             extract_threads,
             batch_point_memory_bytes,
+            raster_max_extent,
+            raster_max_dimension,
+            raster_max_bytes,
             output_dxf,
             laz_parallel,
             experimental_use_in_memory_fs,
@@ -567,6 +587,9 @@ mod test {
             ("processes", "two"),
             ("scalefactor", "invalid"),
             ("scalefactor", "NaN"),
+            ("raster_max_extent", "NaN"),
+            ("raster_max_dimension", "0"),
+            ("raster_max_mib", "0"),
             ("contour_interval", "0"),
             ("coordxfactor", "inf"),
             ("batch", "yes"),

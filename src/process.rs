@@ -37,6 +37,7 @@ use crate::plan::InputFileIndex;
 use crate::plan::Operation;
 use crate::plan::Plan;
 use crate::plan::Rect;
+use crate::raster_limits::RasterSize;
 use crate::render;
 use crate::util::Consumer;
 use crate::util::Timing;
@@ -169,6 +170,7 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Sync + Clone + 'static>
         &config.batchoutfolder,
         staging_folder,
         padding,
+        config.raster_max_extent,
     )
     .context("creating plan")?;
     if let Some(targets) = targets {
@@ -715,7 +717,7 @@ fn crop_canvas_dimension(extent: f64, scalefactor: f64) -> anyhow::Result<u32> {
 fn checked_image_dimension(pixels: f64) -> anyhow::Result<u32> {
     anyhow::ensure!(
         pixels.is_finite() && pixels > 0.0 && pixels <= f64::from(u32::MAX),
-        "image dimensions exceed the supported range"
+        "image dimension {pixels} exceeds the supported range"
     );
     Ok(pixels as u32)
 }
@@ -859,6 +861,7 @@ pub fn process_tile(
         skip_rendering,
         ProcessTileExtras::default(),
     )
+    .with_context(|| format!("processing {}", input_file.display()))
 }
 
 fn process_tile_inner(
@@ -899,6 +902,7 @@ fn process_tile_inner(
     // bounds here lets the heightmap skip a second read of xyztemp.xyz.bin.
     // When the copy fits, later stages reuse those points and skip that read.
     let mut converted_bounds = None;
+    let mut expected_bounds = None;
     let mut reused_points = ReusedPoints::new();
     // Points kept in memory never need the temporary cloud. The file is opened
     // on the first point that no longer fits.
@@ -950,6 +954,40 @@ fn process_tile_inner(
             las::LazParallelism::No
         });
         let mut reader = Reader::with_options(fs.open(input_file)?, options)?;
+        let header = reader.header();
+        let header_bounds = header.bounds();
+        let mut header_bounds = Rect::new(
+            header_bounds.min.x,
+            header_bounds.min.y,
+            header_bounds.max.x,
+            header_bounds.max.y,
+        );
+        header_bounds
+            .validate(f64::MAX)
+            .context("validating LAS header")?;
+        header_bounds.minx *= xfactor;
+        header_bounds.maxx *= xfactor;
+        header_bounds.miny *= yfactor;
+        header_bounds.maxy *= yfactor;
+        if xfactor < 0.0 {
+            std::mem::swap(&mut header_bounds.minx, &mut header_bounds.maxx);
+        }
+        if yfactor < 0.0 {
+            std::mem::swap(&mut header_bounds.miny, &mut header_bounds.maxy);
+        }
+        header_bounds
+            .validate(config.raster_max_extent)
+            .context("validating scaled LAS header")?;
+        let transforms = header.transforms();
+        let quantization = [
+            (transforms.x.scale * xfactor).abs(),
+            (transforms.y.scale * yfactor).abs(),
+        ];
+        anyhow::ensure!(
+            quantization.iter().all(|step| step.is_finite()),
+            "invalid LAS XY coordinate resolution"
+        );
+        expected_bounds = Some(header_bounds.expected_points(0.0, quantization));
         let header_points = reader.header().number_of_points();
         let expected_points = if thinfactor < 1.0 {
             ((header_points as f64) * thinfactor).ceil() as u64
@@ -1055,6 +1093,9 @@ fn process_tile_inner(
     }
 
     let point_bounds = bounds.or(converted_bounds);
+    if let (Some(actual), Some(expected)) = (point_bounds, expected_bounds) {
+        actual.validate_expected(&expected, 2.0 * scalefactor)?;
+    }
     let retained = reused_points.into_vec();
     let cloud = staged_points.or_else(|| retained.as_deref().map(PointRecords::Slice));
     // Vegetation reads this copy when the points fit in memory. A reduced
@@ -1069,8 +1110,7 @@ fn process_tile_inner(
             "Building ground heightmap from {} converted points",
             points.len()
         );
-        contours::heightmap_from_points(config, points, point_bounds)
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?
+        contours::heightmap_from_points(config, points, point_bounds)?
     } else {
         contours::xyz2heightmap_with_bounds(
             fs,
@@ -1078,8 +1118,7 @@ fn process_tile_inner(
             tmpfolder,
             "xyztemp.xyz.bin", //point cloud in
             point_bounds,
-        )
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?
+        )?
     };
     // Contours do not read the cloud again. Drop it before that work.
     let retained = if contoursonly { None } else { retained };
@@ -1167,7 +1206,7 @@ fn process_tile_inner(
                     cloud,
                 )
             };
-            make_vegetation.map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            make_vegetation.map_err(|error| anyhow::anyhow!("{error:#}"))?;
         }
 
         if let Some(save) = primary_save {
@@ -1230,7 +1269,7 @@ fn process_tile_inner(
         info!("Vegetation generation");
         timing.start_section("vegetation generation");
         vegetation::makevege_reusing_points(fs, config, tmpfolder, None, cloud)
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            .map_err(|error| anyhow::anyhow!("{error:#}"))?;
     }
 
     if !vegeonly && !contoursonly {
@@ -1337,6 +1376,7 @@ fn shift_world_file(
 
 fn write_cropped_png<P>(
     fs: &impl FileSystem,
+    config: &Config,
     source: &ImageBuffer<P, Vec<u8>>,
     dest: &Path,
     size: (u32, u32),
@@ -1346,6 +1386,12 @@ fn write_cropped_png<P>(
 where
     P: Pixel<Subpixel = u8> + image::PixelWithColorType,
 {
+    RasterSize {
+        width: size.0 as usize,
+        height: size.1 as usize,
+    }
+    .validate(config, "batch crop", P::CHANNEL_COUNT.into())
+    .with_context(|| format!("allocating crop for {}", dest.display()))?;
     let mut canvas = ImageBuffer::from_pixel(size.0, size.1, background);
     image::imageops::overlay(&mut canvas, source, at.0, at.1);
     canvas.write_to(&mut fs.create(dest)?, image::ImageFormat::Png)?;
@@ -1415,15 +1461,24 @@ pub fn batch_process<T: Into<PreparedTile>>(
         let input_wait = wait_started.map(|started| started.elapsed());
         let prepared = prepared.into();
         let laz_path = prepared.tile;
+        let file_to_process = plan.get_input_file(laz_path);
+        let infile = file_to_process.path.as_path();
+        let discard_staging = || {
+            let path = &file_to_process.staging_path;
+            if prepared.points.is_none()
+                && fs.exists(path)
+                && let Err(error) = fs.remove_file(path)
+            {
+                log::warn!("could not remove staging file {}: {error}", path.display());
+            }
+        };
         if worker_error.is_some() {
+            discard_staging();
             continue;
         }
         let tile_name = format!("{laz_path:?}");
         let tile_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             (|| -> anyhow::Result<()> {
-                let file_to_process = plan.get_input_file(laz_path);
-
-                let infile = file_to_process.path.as_path();
                 let laz = infile
                     .file_stem()
                     .and_then(|stem| stem.to_str())
@@ -1440,6 +1495,36 @@ pub fn batch_process<T: Into<PreparedTile>>(
                     maxx,
                     maxy,
                 } = file_to_process.header.bounds;
+
+                if let Some(bounds) = prepared.bounds {
+                    let expected = file_to_process.header.bounds.expected_points(
+                        TILE_EXTRACTION_PADDING_M,
+                        file_to_process.header.xy_quantization,
+                    );
+                    bounds.validate_expected(&expected, 2.0 * scalefactor)?;
+                }
+
+                // Use header-derived dimensions to reject impossible crops before writing outputs.
+                if !contoursonly && !cliffsonly {
+                    let width = maxx - minx;
+                    let height = maxy - miny;
+                    if savetempfiles || (!vegeonly && (!conf.vector_output || has_zip)) {
+                        let size = RasterSize {
+                            width: crop_canvas_dimension(width, scalefactor)? as usize,
+                            height: crop_canvas_dimension(height, scalefactor)? as usize,
+                        };
+                        size.validate(conf, "batch map or undergrowth crop", if savetempfiles { 4 } else { 3 })
+                            .with_context(|| format!("header extent {width} x {height}, rendering scale factor {scalefactor}"))?;
+                    }
+                    if savetempfiles {
+                        let size = RasterSize {
+                            width: checked_image_dimension(width + GRID_PIXEL_SIZE_M)? as usize,
+                            height: checked_image_dimension(height + GRID_PIXEL_SIZE_M)? as usize,
+                        };
+                        size.validate(conf, "batch vegetation crop", 3)
+                            .with_context(|| format!("header extent {width} x {height}, grid spacing {GRID_PIXEL_SIZE_M}"))?;
+                    }
+                }
 
                 let tmpfolder = PathBuf::from(format!("temp{thread}"));
                 // The worker owns this staged cloud. Put it where the tile reads it
@@ -1521,6 +1606,7 @@ pub fn batch_process<T: Into<PreparedTile>>(
                             let image = fs.read_image_png(&name)?.to_rgb8();
                             write_cropped_png(
                                 fs,
+                                conf,
                                 &image,
                                 Path::new(&name),
                                 (width, height),
@@ -1552,6 +1638,7 @@ pub fn batch_process<T: Into<PreparedTile>>(
                             .to_rgba8();
                         write_cropped_png(
                             fs,
+                            conf,
                             &undergrowth,
                             Path::new(&format!("{batchoutfolder}/{laz}_undergrowth.png")),
                             (
@@ -1572,6 +1659,7 @@ pub fn batch_process<T: Into<PreparedTile>>(
                         let height = checked_image_dimension(maxy - miny + GRID_PIXEL_SIZE_M)?;
                         write_cropped_png(
                             fs,
+                            conf,
                             &vegetation,
                             Path::new(&format!("{batchoutfolder}/{laz}_vege.png")),
                             (width, height),
@@ -1600,6 +1688,7 @@ pub fn batch_process<T: Into<PreparedTile>>(
                                 let image = fs.read_image_png(&source)?.to_luma8();
                                 write_cropped_png(
                                     fs,
+                                    conf,
                                     &image,
                                     Path::new(&dest),
                                     (width, height),
@@ -1678,8 +1767,14 @@ pub fn batch_process<T: Into<PreparedTile>>(
         }));
         match tile_result {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => worker_error = Some(error),
+            Ok(Err(error)) => {
+                discard_staging();
+                let error = error.context(format!("processing {}", infile.display()));
+                log::error!("{error:#}");
+                worker_error = Some(error);
+            }
             Err(_) => {
+                discard_staging();
                 worker_error = Some(anyhow::anyhow!(
                     "batch worker panicked while processing tile {tile_name}"
                 ));

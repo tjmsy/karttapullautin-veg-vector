@@ -1,3 +1,4 @@
+use anyhow::Context;
 use log::info;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap as HashMap;
@@ -10,6 +11,8 @@ use crate::geometry::{BinaryDxf, Bounds, Classification, Point2, Polylines};
 use crate::io::fs::FileSystem;
 use crate::io::heightmap::{HeightMap, snap_off_contour};
 use crate::io::xyz::{PointRecords, XyzInternalReader, XyzRecord};
+use crate::plan::Rect;
+use crate::raster_limits::RasterSize;
 use crate::vec2d::Vec2D;
 
 #[derive(Clone, Copy, Debug)]
@@ -68,6 +71,34 @@ impl PointBounds {
             self.ymax = other.ymax;
         }
     }
+
+    pub(crate) fn validate_expected(self, expected: &Rect, scale: f64) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.invalid,
+            "point cloud contains non-finite coordinates or elevation"
+        );
+        if self.count == 0
+            || (self.xmin >= expected.minx
+                && self.xmax <= expected.maxx
+                && self.ymin >= expected.miny
+                && self.ymax <= expected.maxy)
+        {
+            return Ok(());
+        }
+        let actual = Rect::new(self.xmin, self.ymin, self.xmax, self.ymax);
+        let request = ground_grid(scale, &actual).and_then(|(_, _, size)| {
+            let (cells, bytes) = size.estimate(GROUND_BYTES_PER_CELL)?;
+            Ok(format!(
+                "{} x {} cells, {cells} total, {bytes} estimated bytes",
+                size.width, size.height
+            ))
+        });
+        let request =
+            request.unwrap_or_else(|error| format!("unrepresentable dimensions ({error:#})"));
+        anyhow::bail!(
+            "point cloud XY bounds {actual:?} outside expected LAS bounds {expected:?}; heightmap at grid spacing {scale} would require {request}"
+        );
+    }
 }
 
 pub(crate) const REUSABLE_POINT_MAX_BYTES: u64 = 512 * 1024 * 1024;
@@ -92,33 +123,40 @@ struct GroundAccumulator {
     grid_height: usize,
 }
 
-impl GroundAccumulator {
-    fn new(scale: f64, xmin: f64, xmax: f64, ymin: f64, ymax: f64) -> Result<Self, Box<dyn Error>> {
-        let xmin = (xmin / scale).floor() * scale;
-        let ymin = (ymin / scale).floor() * scale;
-        let xmax = (xmax / scale).ceil() * scale;
-        let ymax = (ymax / scale).ceil() * scale;
-        if !(xmin.is_finite() && ymin.is_finite() && xmax.is_finite() && ymax.is_finite()) {
-            return Err(
-                anyhow::anyhow!("heightmap bounds exceed the supported coordinate range").into(),
-            );
-        }
+const GROUND_BYTES_PER_CELL: u64 = (size_of::<f64>() + size_of::<u32>()) as u64;
 
-        let dimension = |min: f64, max: f64| -> anyhow::Result<usize> {
-            let cells = (max - min) / scale;
-            anyhow::ensure!(
-                cells.is_finite() && cells >= 0.0 && cells < usize::MAX as f64,
-                "heightmap dimensions exceed the supported range"
-            );
-            (cells as usize)
-                .checked_add(1)
-                .ok_or_else(|| anyhow::anyhow!("heightmap dimensions overflow"))
-        };
-        let w = dimension(xmin, xmax)?;
-        let grid_height = dimension(ymin, ymax)?;
-        let cells = w
-            .checked_mul(grid_height)
-            .ok_or_else(|| anyhow::anyhow!("heightmap dimensions overflow"))?;
+fn ground_grid(scale: f64, bounds: &Rect) -> anyhow::Result<(f64, f64, RasterSize)> {
+    anyhow::ensure!(
+        scale.is_finite() && scale > 0.0,
+        "heightmap scale must be finite and positive"
+    );
+    let xmin = (bounds.minx / scale).floor() * scale;
+    let ymin = (bounds.miny / scale).floor() * scale;
+    let xmax = (bounds.maxx / scale).ceil() * scale;
+    let ymax = (bounds.maxy / scale).ceil() * scale;
+    let size = RasterSize::from_dimensions(
+        ((xmax - xmin) / scale).floor() + 1.0,
+        ((ymax - ymin) / scale).floor() + 1.0,
+    )?;
+    Ok((xmin, ymin, size))
+}
+
+impl GroundAccumulator {
+    fn new(config: &Config, scale: f64, bounds: Rect) -> anyhow::Result<Self> {
+        let (xmin, ymin, size) = ground_grid(scale, &bounds)
+            .with_context(|| format!("heightmap bounds {bounds:?}, grid spacing {scale}"))?;
+        let bytes = size
+            .validate(config, "heightmap", GROUND_BYTES_PER_CELL)
+            .with_context(|| format!("heightmap bounds {bounds:?}, grid spacing {scale}"))?;
+        bounds.validate(config.raster_max_extent).with_context(|| {
+            format!(
+                "heightmap raster {} x {}, {bytes} estimated bytes, grid spacing {scale}",
+                size.width, size.height
+            )
+        })?;
+        let w = size.width;
+        let grid_height = size.height;
+        let cells = w * grid_height;
 
         let avg_alt = Vec2D::try_new(w, grid_height, 0.0)?;
         let mut counts = Vec::<u32>::new();
@@ -136,7 +174,7 @@ impl GroundAccumulator {
         })
     }
 
-    fn add(&mut self, water_class: u8, record: &XyzRecord) -> Result<(), Box<dyn Error>> {
+    fn add(&mut self, water_class: u8, record: &XyzRecord) -> anyhow::Result<()> {
         if record.classification == 2 || record.classification == water_class {
             let idx_x = heightmap_grid_index(record.x, self.xmin, self.scale, self.avg_alt.width());
             let idx_y =
@@ -182,7 +220,9 @@ pub fn xyz2heightmap(
     tmpfolder: &Path,
     xyzfilein: &str, // this should be point cloud in
 ) -> Result<HeightMap, Box<dyn Error>> {
-    xyz2heightmap_with_bounds(fs, config, tmpfolder, xyzfilein, None)
+    Ok(xyz2heightmap_with_bounds(
+        fs, config, tmpfolder, xyzfilein, None,
+    )?)
 }
 
 /// Heightmap from points already in memory. `bounds` is the same extent the file reader would use.
@@ -190,18 +230,15 @@ pub(crate) fn heightmap_from_points(
     config: &Config,
     points: PointRecords<'_>,
     bounds: Option<PointBounds>,
-) -> Result<HeightMap, Box<dyn Error>> {
+) -> anyhow::Result<HeightMap> {
     let scale = 2.0 * config.scalefactor;
     if !(scale.is_finite() && scale > 0.0) {
-        return Err(anyhow::anyhow!("heightmap scale must be finite and positive").into());
+        anyhow::bail!("heightmap scale must be finite and positive");
     }
     let (xmin, xmax, ymin, ymax, count) = match bounds {
         Some(bounds) => {
             if bounds.invalid {
-                return Err(anyhow::anyhow!(
-                    "point cloud contains non-finite coordinates or elevation"
-                )
-                .into());
+                anyhow::bail!("point cloud contains non-finite coordinates or elevation");
             }
             (
                 bounds.xmin,
@@ -217,10 +254,7 @@ pub(crate) fn heightmap_from_points(
                 scanned.add(record.x, record.y, record.z);
             }
             if scanned.invalid {
-                return Err(anyhow::anyhow!(
-                    "point cloud contains non-finite coordinates or elevation"
-                )
-                .into());
+                anyhow::bail!("point cloud contains non-finite coordinates or elevation");
             }
             (
                 scanned.xmin,
@@ -232,9 +266,9 @@ pub(crate) fn heightmap_from_points(
         }
     };
     if count == 0 {
-        return Err(anyhow::anyhow!("point cloud contains no points").into());
+        anyhow::bail!("point cloud contains no points");
     }
-    let mut ground = GroundAccumulator::new(scale, xmin, xmax, ymin, ymax)?;
+    let mut ground = GroundAccumulator::new(config, scale, Rect::new(xmin, ymin, xmax, ymax))?;
     for record in points.iter() {
         ground.add(config.water_class, record)?;
     }
@@ -247,11 +281,11 @@ pub(crate) fn xyz2heightmap_with_bounds(
     tmpfolder: &Path,
     xyzfilein: &str,
     bounds: Option<PointBounds>,
-) -> Result<HeightMap, Box<dyn Error>> {
+) -> anyhow::Result<HeightMap> {
     info!("Generating heightmap...");
     let scale = 2.0 * config.scalefactor;
     if !(scale.is_finite() && scale > 0.0) {
-        return Err(anyhow::anyhow!("heightmap scale must be finite and positive").into());
+        anyhow::bail!("heightmap scale must be finite and positive");
     }
 
     // read all points to find the bounding box
@@ -269,10 +303,7 @@ pub(crate) fn xyz2heightmap_with_bounds(
     let xyz_file_in = tmpfolder.join(xyzfilein);
     if let Some(bounds) = bounds {
         if bounds.invalid {
-            return Err(anyhow::anyhow!(
-                "point cloud contains non-finite coordinates or elevation"
-            )
-            .into());
+            anyhow::bail!("point cloud contains non-finite coordinates or elevation");
         }
         xmin = bounds.xmin;
         xmax = bounds.xmax;
@@ -287,10 +318,7 @@ pub(crate) fn xyz2heightmap_with_bounds(
                 let y: f64 = r.y;
                 let h: f64 = r.z as f64;
                 if !(x.is_finite() && y.is_finite() && h.is_finite()) {
-                    return Err(anyhow::anyhow!(
-                        "point cloud contains non-finite coordinates or elevation"
-                    )
-                    .into());
+                    anyhow::bail!("point cloud contains non-finite coordinates or elevation");
                 }
                 point_count = point_count
                     .checked_add(1)
@@ -323,10 +351,10 @@ pub(crate) fn xyz2heightmap_with_bounds(
         );
     }
     if point_count == 0 {
-        return Err(anyhow::anyhow!("point cloud contains no points").into());
+        anyhow::bail!("point cloud contains no points");
     }
 
-    let mut ground = GroundAccumulator::new(scale, xmin, xmax, ymin, ymax)?;
+    let mut ground = GroundAccumulator::new(config, scale, Rect::new(xmin, ymin, xmax, ymax))?;
 
     let accumulation_started = profile.then(web_time::Instant::now);
     let mut reader = XyzInternalReader::new(fs.open(&xyz_file_in)?)?;
