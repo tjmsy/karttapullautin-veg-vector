@@ -415,7 +415,9 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Sync + Clone + 'static>
                                         Entry::Occupied(e) => e.into_mut(),
                                         Entry::Vacant(e) => e.insert(PointStage::new(point_budget.as_ref(), open)?),
                                     };
-                                    writer.append(&routed_sets[index], open)?;
+                                    if let Some(reason) = writer.append(&routed_sets[index], open)? {
+                                        reason.log(&to_file.path);
+                                    }
                                     if let Some(started) = write_started {
                                         let elapsed = started.elapsed();
                                         write_time += elapsed;
@@ -475,7 +477,9 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Sync + Clone + 'static>
                                     };
 
                                     // write all at once
-                                    writer.append(&records, open)?;
+                                    if let Some(reason) = writer.append(&records, open)? {
+                                        reason.log(&to_file.path);
+                                    }
                                     if let Some(started) = write_started {
                                         let elapsed = started.elapsed();
                                         write_time += elapsed;

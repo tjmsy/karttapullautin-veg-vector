@@ -1,4 +1,5 @@
 use std::io::{self, Seek, Write};
+use std::path::Path;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering::Relaxed},
@@ -12,6 +13,37 @@ pub(super) struct PointBudget {
     peak: AtomicUsize,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SpillReason {
+    Budget {
+        requested: usize,
+        used: usize,
+        limit: usize,
+    },
+    Allocation {
+        requested: usize,
+    },
+}
+
+impl SpillReason {
+    pub(super) fn log(&self, input: &Path) {
+        match *self {
+            Self::Budget {
+                requested,
+                used,
+                limit,
+            } => log::warn!(
+                "[point handoff] spilling input={} reason=budget_exhausted requested_bytes={requested} used_bytes={used} limit_bytes={limit}",
+                input.display()
+            ),
+            Self::Allocation { requested } => log::warn!(
+                "[point handoff] spilling input={} reason=allocation_failed requested_bytes={requested}",
+                input.display()
+            ),
+        }
+    }
+}
+
 impl PointBudget {
     pub(super) fn new(limit: usize) -> Self {
         Self {
@@ -21,17 +53,22 @@ impl PointBudget {
         }
     }
 
-    fn claim(&self, bytes: usize) -> bool {
-        let Ok(previous) = self.used.fetch_update(Relaxed, Relaxed, |used| {
-            used.checked_add(bytes).filter(|total| *total <= self.limit)
-        }) else {
-            return false;
-        };
+    fn claim(&self, bytes: usize) -> Result<(), SpillReason> {
+        let previous = self
+            .used
+            .fetch_update(Relaxed, Relaxed, |used| {
+                used.checked_add(bytes).filter(|total| *total <= self.limit)
+            })
+            .map_err(|used| SpillReason::Budget {
+                requested: bytes,
+                used,
+                limit: self.limit,
+            })?;
         let reserved = previous + bytes;
         if reserved > self.peak.load(Relaxed) {
             self.peak.fetch_max(reserved, Relaxed);
         }
-        true
+        Ok(())
     }
 
     pub(super) fn peak_reserved_bytes(&self) -> usize {
@@ -58,30 +95,30 @@ impl StagedPoints {
         PointRecords::Chunks(&self.chunks)
     }
 
-    fn append(&mut self, records: &[XyzRecord]) -> bool {
+    fn append(&mut self, records: &[XyzRecord]) -> Result<(), SpillReason> {
         if records.is_empty() {
-            return true;
+            return Ok(());
         }
         let bytes = std::mem::size_of_val(records);
         // Keep chunks separate so growing a cloud never copies previous records.
-        if !self.budget.claim(bytes) {
-            return false;
-        }
+        self.budget.claim(bytes)?;
         let mut chunk = Vec::<XyzRecord>::new();
         if chunk.try_reserve_exact(records.len()).is_err() {
             self.budget.used.fetch_sub(bytes, Relaxed);
-            return false;
+            return Err(SpillReason::Allocation { requested: bytes });
         }
         let actual = chunk.capacity() * size_of::<XyzRecord>();
-        if actual > bytes && !self.budget.claim(actual - bytes) {
-            drop(chunk);
-            self.budget.used.fetch_sub(bytes, Relaxed);
-            return false;
+        if actual > bytes {
+            if let Err(reason) = self.budget.claim(actual - bytes) {
+                drop(chunk);
+                self.budget.used.fetch_sub(bytes, Relaxed);
+                return Err(reason);
+            }
         }
         self.charged += actual;
         chunk.extend_from_slice(records);
         self.chunks.push(chunk);
-        true
+        Ok(())
     }
 }
 
@@ -112,19 +149,23 @@ impl<W: Write + Seek> PointStage<W> {
         &mut self,
         records: &[XyzRecord],
         open: impl FnOnce() -> io::Result<W>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<SpillReason>> {
         match self {
-            Self::File(writer) => writer.write_records(records),
+            Self::File(writer) => {
+                writer.write_records(records)?;
+                Ok(None)
+            }
             Self::Memory(points) => {
-                if !points.append(records) {
+                if let Err(reason) = points.append(records) {
                     let mut writer = XyzInternalWriter::new(open()?);
                     for chunk in &points.chunks {
                         writer.write_records(chunk)?;
                     }
                     writer.write_records(records)?;
                     *self = Self::File(writer);
+                    return Ok(Some(reason));
                 }
-                Ok(())
+                Ok(None)
             }
         }
     }
@@ -169,8 +210,16 @@ mod tests {
 
         let mut second = PointStage::new(Some(&budget), open).unwrap();
         second.append(&points[3..5], open).unwrap();
-        second.append(&points[5..], open).unwrap();
+        assert_eq!(
+            second.append(&points[5..], open).unwrap(),
+            Some(SpillReason::Budget {
+                requested: 2 * bytes,
+                used: 5 * bytes,
+                limit: 6 * bytes,
+            })
+        );
         assert_eq!(budget.used.load(Relaxed), 3 * bytes);
+        assert_eq!(second.append(&[], open).unwrap(), None);
         let PointStage::File(mut writer) = second else {
             panic!("second cloud exceeded the available budget");
         };
