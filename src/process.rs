@@ -781,6 +781,20 @@ impl ReusedPoints {
         self.points.as_deref()
     }
 
+    /// Move the retained prefix into the file before writing further records.
+    fn spill<W: std::io::Write + std::io::Seek>(
+        &mut self,
+        open: impl FnOnce() -> std::io::Result<W>,
+    ) -> std::io::Result<XyzInternalWriter<W>> {
+        let mut writer = XyzInternalWriter::new(open()?);
+        if let Some(points) = self.points() {
+            writer.write_records(points)?;
+        }
+        // A partial in-memory cloud must never be returned as the complete cloud.
+        self.points = None;
+        Ok(writer)
+    }
+
     /// Keep the record, or append it to the temporary cloud once the copy no
     /// longer fits in memory. The points stored so far are written out first.
     fn store<W: std::io::Write + std::io::Seek>(
@@ -792,13 +806,7 @@ impl ReusedPoints {
         if !self.push(record) {
             let writer = match writer.as_mut() {
                 Some(writer) => writer,
-                None => {
-                    let mut opened = XyzInternalWriter::new(open()?);
-                    if let Some(points) = self.points() {
-                        opened.write_records(points)?;
-                    }
-                    writer.insert(opened)
-                }
+                None => writer.insert(self.spill(open)?),
             };
             writer.write_records(&[record])?;
         }
@@ -1852,6 +1860,33 @@ mod tests {
             let error = parse_xyz_line(line, 7).unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
         }
+    }
+
+    #[test]
+    fn spilling_a_cloud_never_returns_the_retained_prefix() {
+        use super::ReusedPoints;
+        use crate::io::xyz::XyzInternalReader;
+        use std::io::Cursor;
+
+        let first = XyzRecord {
+            x: 1.0,
+            ..Default::default()
+        };
+        let second = XyzRecord {
+            x: 2.0,
+            ..Default::default()
+        };
+        let mut retained = ReusedPoints::from_vec(vec![first]);
+        let mut writer = Some(retained.spill(|| Ok(Cursor::new(Vec::new()))).unwrap());
+        retained
+            .store(second, &mut writer, || unreachable!())
+            .unwrap();
+        assert!(retained.into_vec().is_none());
+
+        let bytes = writer.as_mut().unwrap().finish().unwrap().into_inner();
+        let mut reader = XyzInternalReader::new(Cursor::new(bytes)).unwrap();
+        assert_eq!(reader.next_chunk().unwrap().unwrap(), &[first, second]);
+        assert!(reader.next_chunk().unwrap().is_none());
     }
 
     #[test]
