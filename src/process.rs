@@ -742,18 +742,20 @@ struct ReusedPoints {
 }
 
 impl ReusedPoints {
+    const MAX_POINTS: usize =
+        (contours::REUSABLE_POINT_MAX_BYTES / size_of::<XyzRecord>() as u64) as usize;
+
     fn new() -> Self {
         Self {
             points: Some(Vec::new()),
-            max_points: (contours::REUSABLE_POINT_MAX_BYTES / size_of::<XyzRecord>() as u64)
-                as usize,
+            max_points: Self::MAX_POINTS,
         }
     }
 
-    fn from_vec(points: Vec<XyzRecord>) -> Self {
+    fn from_vec(points: Vec<XyzRecord>, max_points: usize) -> Self {
         Self {
             points: Some(points),
-            ..Self::new()
+            max_points,
         }
     }
 
@@ -845,10 +847,13 @@ impl ReusedPoints {
 fn load_reusable_cloud(
     fs: &impl FileSystem,
     path: &Path,
+    max_points: usize,
 ) -> anyhow::Result<Option<Vec<XyzRecord>>> {
     let mut reader = XyzInternalReader::new(fs.open(path)?)
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    let Some(capacity) = contours::reusable_point_capacity(reader.record_count()) else {
+    let Some(capacity) = contours::reusable_point_capacity(reader.record_count())
+        .filter(|&capacity| capacity <= max_points)
+    else {
         return Ok(None);
     };
     let mut points = Vec::new();
@@ -1068,7 +1073,7 @@ fn prepare_tile_points(
             info!("Copying input file");
             fs.copy(input_file, &target_file)?;
         }
-        if let Some(points) = load_reusable_cloud(fs, &target_file)? {
+        if let Some(points) = load_reusable_cloud(fs, &target_file, max_reused_points)? {
             if bounds.is_none() {
                 let mut scanned = contours::PointBounds::default();
                 for record in &points {
@@ -1076,7 +1081,7 @@ fn prepare_tile_points(
                 }
                 converted_bounds = Some(scanned);
             }
-            reused_points = ReusedPoints::from_vec(points);
+            reused_points = ReusedPoints::from_vec(points, max_reused_points);
         }
     } else {
         return Err(anyhow::anyhow!(
@@ -1365,7 +1370,7 @@ fn process_tile_inner(
         prepared_in_place,
         bounds,
         staged_points.is_some(),
-        ReusedPoints::new().max_points,
+        ReusedPoints::MAX_POINTS,
     )?;
 
     let &Config {
@@ -2101,6 +2106,30 @@ mod tests {
                     vec![0.0, 1.0, 2.0]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn binary_cloud_reuse_respects_the_limit() {
+        use crate::io::xyz::XyzInternalWriter;
+        use std::path::Path;
+
+        let config = crate::config::Config::load_or_create_default().unwrap();
+        for count in [2, 3] {
+            let fs = MemoryFileSystem::new();
+            fs.create_dir_all(Path::new("temp")).unwrap();
+            let input = Path::new("sheet.xyz.bin");
+            let mut writer = XyzInternalWriter::new(fs.create(input).unwrap());
+            writer
+                .write_records(&vec![XyzRecord::default(); count])
+                .unwrap();
+            writer.finish().unwrap();
+            let (_, retained) = super::prepare_tile_points(
+                &fs, &config, Path::new("temp"), input, false, None, false, 2,
+            )
+            .unwrap();
+            assert_eq!(retained.as_ref().map(Vec::len), (count == 2).then_some(2));
+            assert!(fs.exists(Path::new("temp/xyztemp.xyz.bin")));
         }
     }
 
