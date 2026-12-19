@@ -209,8 +209,10 @@ fn read_input_file(
         .join(name)
         .with_extension("png");
     let staging_path = staging_folder.join(name).with_extension("xyz.bin");
+    // A public LAS header is a few hundred bytes. Avoid filling the large
+    // streaming buffer used when reading point data.
     let mut file = fs
-        .open(&path)
+        .open_with_buffer_capacity(&path, 4096)
         .with_context(|| format!("opening {}", path.display()))?;
     let header: Header = las::raw::Header::read_from(&mut file)
         .with_context(|| format!("reading LAS header for {}", path.display()))?

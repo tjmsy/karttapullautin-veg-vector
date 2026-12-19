@@ -34,8 +34,16 @@ impl FileSystem for LocalFileSystem {
         &self,
         path: impl AsRef<Path>,
     ) -> Result<impl BufRead + Seek + Send + 'static, io::Error> {
+        self.open_with_buffer_capacity(path, crate::constants::ONE_MEGABYTE)
+    }
+
+    fn open_with_buffer_capacity(
+        &self,
+        path: impl AsRef<Path>,
+        capacity: usize,
+    ) -> Result<impl BufRead + Seek + Send + Sync + 'static, io::Error> {
         Ok(BufReader::with_capacity(
-            crate::constants::ONE_MEGABYTE,
+            capacity.max(1),
             std::fs::File::open(path)?,
         ))
     }
@@ -90,5 +98,18 @@ impl FileSystem for LocalFileSystem {
             .context("extracting zip archive")?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FileSystem, LocalFileSystem};
+    use std::io::BufRead;
+
+    #[test]
+    fn short_reads_use_the_requested_buffer_capacity() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/pullauta.default.ini");
+        let mut file = LocalFileSystem.open_with_buffer_capacity(path, 4096).unwrap();
+        assert_eq!(file.fill_buf().unwrap().len(), 4096);
     }
 }

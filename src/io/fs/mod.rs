@@ -23,6 +23,16 @@ pub trait FileSystem: std::fmt::Debug {
         path: impl AsRef<Path>,
     ) -> Result<impl BufRead + Seek + Send + Sync + 'static, io::Error>;
 
+    /// Open a file with a buffer-size hint for short reads. Backends may ignore
+    /// the hint when their storage already provides buffered access.
+    fn open_with_buffer_capacity(
+        &self,
+        path: impl AsRef<Path>,
+        _capacity: usize,
+    ) -> Result<impl BufRead + Seek + Send + Sync + 'static, io::Error> {
+        self.open(path)
+    }
+
     /// Open a file for writing. This is always Buffered.
     fn create(&self, path: impl AsRef<Path>) -> Result<impl Write + Seek, io::Error>;
 
