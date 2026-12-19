@@ -913,11 +913,10 @@ fn prepare_tile_points(
     config: &Config,
     tmpfolder: &Path,
     input_file: &Path,
-    prepared_in_place: bool,
-    bounds: Option<contours::PointBounds>,
-    has_staged_points: bool,
+    extras: &ProcessTileExtras<'_>,
     max_reused_points: usize,
 ) -> anyhow::Result<(Option<contours::PointBounds>, Option<Vec<XyzRecord>>)> {
+    let bounds = extras.bounds;
     let filename = input_file
         .file_name()
         .ok_or_else(|| anyhow::anyhow!("No extension for input file {}", input_file.display()))?
@@ -938,7 +937,7 @@ fn prepare_tile_points(
     // on the first point that no longer fits.
     let mut cloud_writer: Option<XyzInternalWriter<_>> = None;
 
-    if has_staged_points {
+    if extras.points.is_some() {
         debug!("Using directly staged points");
     } else if filename.ends_with(".xyz") {
         // if we are here we don't know if the file has at least 6 columns, but we assume that it is in the format
@@ -1071,7 +1070,7 @@ fn prepare_tile_points(
             }
         }
     } else if filename.ends_with(".xyz.bin") {
-        if prepared_in_place {
+        if extras.prepared_in_place {
             anyhow::ensure!(input_file == target_file, "prepared input path mismatch");
             debug!("Using prepared input file in place");
         } else if input_file != target_file {
@@ -1355,11 +1354,7 @@ fn process_tile_inner(
     skip_rendering: bool,
     extras: ProcessTileExtras<'_>,
 ) -> anyhow::Result<()> {
-    let ProcessTileExtras {
-        prepared_in_place,
-        bounds,
-        points: staged_points,
-    } = extras;
+    let staged_points = extras.points;
     let mut timing = Timing::start_now("process_tile");
     fs.create_dir_all(tmpfolder)?;
 
@@ -1372,9 +1367,7 @@ fn process_tile_inner(
         config,
         tmpfolder,
         input_file,
-        prepared_in_place,
-        bounds,
-        staged_points.is_some(),
+        &extras,
         ReusedPoints::MAX_POINTS,
     )?;
 
@@ -2090,9 +2083,15 @@ mod tests {
             drop(source);
             let temp = Path::new("temp");
             fs.create_dir_all(temp).unwrap();
-            let (bounds, retained) =
-                super::prepare_tile_points(&fs, &config, temp, input, false, None, false, 2)
-                    .unwrap();
+            let (bounds, retained) = super::prepare_tile_points(
+                &fs,
+                &config,
+                temp,
+                input,
+                &super::ProcessTileExtras::default(),
+                2,
+            )
+            .unwrap();
             assert!(bounds.is_some());
             let cloud = temp.join("xyztemp.xyz.bin");
             if count == 2 {
@@ -2134,7 +2133,12 @@ mod tests {
                 .unwrap();
             writer.finish().unwrap();
             let (_, retained) = super::prepare_tile_points(
-                &fs, &config, Path::new("temp"), input, false, None, false, 2,
+                &fs,
+                &config,
+                Path::new("temp"),
+                input,
+                &super::ProcessTileExtras::default(),
+                2,
             )
             .unwrap();
             assert_eq!(retained.as_ref().map(Vec::len), (count == 2).then_some(2));
