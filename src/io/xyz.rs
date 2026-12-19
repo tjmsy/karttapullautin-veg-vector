@@ -123,8 +123,12 @@ impl<W: Write + Seek> XyzInternalWriter<W> {
             .take()
             .ok_or_else(|| std::io::Error::other("writer has already been finished"))?;
 
-        // seek to the beginning of the file and write the number of records
-        inner.seek(std::io::SeekFrom::Start(XYZ_MAGIC.len() as u64))?;
+        if self.records_written == 0 {
+            inner.seek(std::io::SeekFrom::Start(0))?;
+            inner.write_all(XYZ_MAGIC)?;
+        } else {
+            inner.seek(std::io::SeekFrom::Start(XYZ_MAGIC.len() as u64))?;
+        }
         self.records_written.to_bytes(&mut inner)?;
         inner.flush()?;
 
@@ -203,14 +207,14 @@ impl<R: Read> XyzInternalReader<R> {
 
     pub fn next_chunk(&mut self) -> std::io::Result<Option<&[XyzRecord]>> {
         if self.records_read >= self.n_records {
-            if let Some(start) = self.start {
+            if let Some(start) = self.start.take() {
                 let elapsed = start.elapsed();
                 debug!(
                     "Read {} records in {:.2?} ({:.2?}/record, {:.3}M records/s, {:.2}MB/s)",
                     self.records_read,
                     elapsed,
-                    elapsed / self.records_read as u32,
-                    self.records_read as f64 / (10e6 * elapsed.as_secs_f64()),
+                    elapsed.div_f64(self.records_read as f64),
+                    self.records_read as f64 / (1_000_000.0 * elapsed.as_secs_f64()),
                     self.records_read as f64 * size_of::<XyzRecord>() as f64
                         / (1024.0 * 1024.0 * elapsed.as_secs_f64()),
                 );
@@ -275,6 +279,16 @@ mod test {
     use crate::io::xyz::XyzRecord;
 
     use super::*;
+
+    #[test]
+    fn empty_cloud_has_a_valid_header() {
+        let mut writer = XyzInternalWriter::new(Cursor::new(Vec::new()));
+        let mut cursor = writer.finish().unwrap();
+        cursor.set_position(0);
+        let mut reader = XyzInternalReader::new(cursor).unwrap();
+        assert_eq!(reader.record_count(), 0);
+        assert!(reader.next_chunk().unwrap().is_none());
+    }
 
     struct FailedWrites(Cursor<Vec<u8>>);
 
