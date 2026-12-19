@@ -737,6 +737,12 @@ fn makevege_impl(
         );
         for x in 0..w_block {
             for y in 0..h_block {
+                // A cell with no green contribution cannot produce a positive
+                // vegetation value. Avoid the height and 5x5 neighbourhood
+                // lookups and the power calculation for these cells.
+                if greenhit[(x, y)] == 0.0 {
+                    continue;
+                }
                 let roof = top[(x, y)]
                     - xyz[(
                         (x as f64 * block / size) as usize,
