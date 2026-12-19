@@ -131,6 +131,18 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Sync + Clone + 'static>
     zip_files: &[String],
     targets: Option<&[&str]>,
 ) -> anyhow::Result<()> {
+    launch_threads_for_targets_with_inputs(fs, config, zip_files, targets, None)
+}
+
+/// Run a batch using an existing directory listing when the caller has one.
+/// The listing must contain every entry in `config.lazfolder`.
+pub fn launch_threads_for_targets_with_inputs<F: FileSystem + Send + Sync + Clone + 'static>(
+    fs: F,
+    config: Arc<Config>,
+    zip_files: &[String],
+    targets: Option<&[&str]>,
+    input_paths: Option<&[PathBuf]>,
+) -> anyhow::Result<()> {
     let point_budget = if config.batch_point_memory_bytes > 0 {
         anyhow::ensure!(
             vegetation::vegetation_temp_is_reduced(&config)
@@ -148,17 +160,16 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Sync + Clone + 'static>
     let staging_folder = Path::new("temp_staging");
 
     let timing = Timing::start_now("create_plan");
-    let mut plan = crate::plan::Plan::new_from_input_files(
+    let plan = crate::plan::Plan::new_from_input_files_with_threads(
         fs.clone(),
         &config.lazfolder,
         &config.batchoutfolder,
         staging_folder,
         padding,
+        config.batch_header_threads,
+        crate::plan::PlanSelection { input_paths, targets },
     )
     .context("creating plan")?;
-    if let Some(targets) = targets {
-        plan.retain_targets(targets)?;
-    }
     plan.validate_input_headers(config.raster_max_extent)
         .context("checking batch inputs")?;
     drop(timing);

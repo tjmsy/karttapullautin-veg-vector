@@ -759,8 +759,14 @@ fn run_batch(config: Arc<Config>, targets_file: Option<&str>) {
         names.lines().filter(|line| !line.is_empty()).collect::<Vec<_>>()
     });
 
+    let listing_started = web_time::Instant::now();
+    let input_paths = cli_result("batch", fs.list(&config.lazfolder));
+    log::info!(
+        "[batch startup] input_directory_ms={}",
+        listing_started.elapsed().as_millis()
+    );
     let mut zip_files = Vec::new();
-    for path in cli_result("batch", fs.list(&config.lazfolder)) {
+    for path in &input_paths {
         if path.extension().is_some_and(|extension| extension == "zip") {
             zip_files.push(path.to_string_lossy().into_owned());
         }
@@ -774,9 +780,14 @@ fn run_batch(config: Arc<Config>, targets_file: Option<&str>) {
         ).unwrap_or_else(batch_failed);
         cli_result("batch", save_memory_batch(&fs, &config));
     } else {
-        pullauta::process::launch_threads_for_targets(
-            fs, config, &zip_files, targets.as_deref(),
-        ).unwrap_or_else(batch_failed);
+        pullauta::process::launch_threads_for_targets_with_inputs(
+            fs,
+            config,
+            &zip_files,
+            targets.as_deref(),
+            Some(&input_paths),
+        )
+        .unwrap_or_else(batch_failed);
     }
 }
 /// The stored name has to keep the suffix `process_tile` uses to choose a reader.

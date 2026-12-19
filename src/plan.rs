@@ -7,6 +7,10 @@ use anyhow::Context;
 use rstar::{AABB, RTree, RTreeObject};
 use rustc_hash::FxHashMap as HashMap;
 use rustc_hash::FxHashSet as HashSet;
+use web_time::Instant;
+
+#[cfg(not(target_family = "wasm"))]
+use rayon::prelude::*;
 
 use crate::io::fs::FileSystem;
 
@@ -14,6 +18,12 @@ pub struct Plan {
     input_files: Vec<InputFile>,
     files_to_process: Vec<InputFileIndex>,
     mapping: HashMap<InputFileIndex, HashSet<InputFileIndex>>,
+}
+
+#[derive(Default)]
+pub(crate) struct PlanSelection<'a> {
+    pub input_paths: Option<&'a [PathBuf]>,
+    pub targets: Option<&'a [&'a str]>,
 }
 
 pub struct InputFile {
@@ -40,43 +50,107 @@ impl Plan {
         staging_folder: &Path,
         padding: f64,
     ) -> anyhow::Result<Self> {
-        let laz_files = discover_las_files(&fs, input_folder)?;
+        Self::build(
+            fs,
+            input_folder,
+            output_folder,
+            staging_folder,
+            padding,
+            PlanSelection::default(),
+            |fs, paths, output, staging| {
+                paths
+                    .into_iter()
+                    .map(|path| read_input_file(fs, path, output, staging))
+                    .collect()
+            },
+        )
+    }
+
+    pub(crate) fn new_from_input_files_with_threads<
+        F: FileSystem + Send + Sync + Clone + 'static,
+    >(
+        fs: F,
+        input_folder: &str,
+        output_folder: &str,
+        staging_folder: &Path,
+        padding: f64,
+        header_threads: usize,
+        selection: PlanSelection<'_>,
+    ) -> anyhow::Result<Self> {
+        Self::build(
+            fs,
+            input_folder,
+            output_folder,
+            staging_folder,
+            padding,
+            selection,
+            |fs, paths, output, staging| {
+                read_input_files(fs, paths, output, staging, header_threads)
+            },
+        )
+    }
+
+    fn build<F: FileSystem>(
+        fs: F,
+        input_folder: &str,
+        output_folder: &str,
+        staging_folder: &Path,
+        padding: f64,
+        selection: PlanSelection<'_>,
+        read_headers: impl FnOnce(&F, Vec<PathBuf>, &str, &Path) -> anyhow::Result<Vec<InputFile>>,
+    ) -> anyhow::Result<Self> {
+        let started = Instant::now();
+        let laz_files = match selection.input_paths {
+            Some(paths) => filter_las_files(paths.iter().cloned())?,
+            None => discover_las_files(&fs, input_folder)?,
+        };
+        let discovery_time = started.elapsed();
         log::info!("Reading headers for {} input files", laz_files.len());
-        let mut input_files: Vec<InputFile> = Vec::with_capacity(laz_files.len());
-        for path in laz_files {
-            input_files.push(read_input_file(&fs, path, output_folder, staging_folder)?);
-        }
+        let started = Instant::now();
+        let input_files = read_headers(&fs, laz_files, output_folder, staging_folder)?;
+        let header_time = started.elapsed();
 
         // Existing outputs do not need a target mapping, but their inputs can
         // still supply neighboring points to unfinished targets.
+        let started = Instant::now();
         let mut files_to_process: Vec<InputFileIndex> = Vec::with_capacity(input_files.len());
         for (i, input_file) in input_files.iter().enumerate() {
             if !fs.exists(&input_file.output_path) {
                 files_to_process.push(InputFileIndex(i));
             }
         }
-        let mut mapping = if files_to_process.is_empty() {
-            HashMap::default()
-        } else {
-            mapping_from_headers(&input_files, padding)
-        };
-        let mut pending = vec![false; input_files.len()];
-        for index in &files_to_process {
-            pending[index.0] = true;
-        }
-        mapping.retain(|index, _| pending[index.0]);
-
-        log::info!(
-            "Found {} input files, {} of which need to be processed",
-            input_files.len(),
-            files_to_process.len()
-        );
-
-        Ok(Self {
+        let output_check_time = started.elapsed();
+        let started = Instant::now();
+        let pending_count = files_to_process.len();
+        let mut plan = Self {
             input_files,
             files_to_process,
-            mapping,
-        })
+            mapping: HashMap::default(),
+        };
+        if let Some(targets) = selection.targets {
+            plan.retain_targets(targets)?;
+        }
+        let mut pending = vec![false; plan.input_files.len()];
+        for index in &plan.files_to_process {
+            pending[index.0] = true;
+        }
+        plan.mapping = mapping_from_headers(&plan.input_files, padding, &pending);
+        let neighbor_time = started.elapsed();
+
+        log::info!(
+            "[batch startup] discovery_ms={} headers_ms={} output_check_ms={} neighbors_ms={}",
+            discovery_time.as_millis(),
+            header_time.as_millis(),
+            output_check_time.as_millis(),
+            neighbor_time.as_millis(),
+        );
+        log::info!(
+            "Found {} input files, {} of which need to be processed",
+            plan.input_files.len(),
+            pending_count
+        );
+
+        Ok(plan)
     }
 
     pub fn get_input_file(&self, index: InputFileIndex) -> &InputFile {
@@ -169,9 +243,11 @@ impl Plan {
 
 /// List LAS/LAZ inputs in a stable order and check for conflicting output names.
 fn discover_las_files(fs: &impl FileSystem, folder: &str) -> anyhow::Result<Vec<PathBuf>> {
-    let mut paths: Vec<_> = fs
-        .list(folder)
-        .context("listing input files")?
+    filter_las_files(fs.list(folder).context("listing input files")?)
+}
+
+fn filter_las_files(paths: impl IntoIterator<Item = PathBuf>) -> anyhow::Result<Vec<PathBuf>> {
+    let mut paths: Vec<_> = paths
         .into_iter()
         .filter(|path| {
             path.extension()
@@ -196,6 +272,44 @@ fn discover_las_files(fs: &impl FileSystem, folder: &str) -> anyhow::Result<Vec<
         }
     }
     Ok(paths)
+}
+
+/// Read independent headers concurrently for larger disk-backed batches. Keep
+/// the results in discovery order, including the first error we report.
+fn read_input_files<F: FileSystem + Sync>(
+    fs: &F,
+    paths: Vec<PathBuf>,
+    output_folder: &str,
+    staging_folder: &Path,
+    header_threads: usize,
+) -> anyhow::Result<Vec<InputFile>> {
+    #[cfg(target_family = "wasm")]
+    let _ = header_threads;
+    #[cfg(not(target_family = "wasm"))]
+    if header_threads > 1 && paths.len() >= 64 && !fs.keeps_files_in_memory() {
+        match rayon::ThreadPoolBuilder::new()
+            .num_threads(header_threads)
+            .build()
+        {
+            Ok(pool) => {
+                let results: Vec<_> = pool.install(|| {
+                    paths
+                        .into_par_iter()
+                        .map(|path| read_input_file(fs, path, output_folder, staging_folder))
+                        .collect()
+                });
+                return results.into_iter().collect();
+            }
+            Err(error) => {
+                log::warn!("Cannot start header read workers; reading sequentially: {error}")
+            }
+        }
+    }
+
+    paths
+        .into_iter()
+        .map(|path| read_input_file(fs, path, output_folder, staging_folder))
+        .collect()
 }
 
 fn read_input_file(
@@ -255,8 +369,12 @@ fn envelope(bounds: &Rect) -> AABB<[f64; 2]> {
 fn mapping_from_headers(
     headers: &[InputFile],
     padding: f64,
+    targets: &[bool],
 ) -> HashMap<InputFileIndex, HashSet<InputFileIndex>> {
     let mut mapping: HashMap<InputFileIndex, HashSet<InputFileIndex>> = HashMap::default();
+    let Some(last_target) = targets.iter().rposition(|&target| target) else {
+        return mapping;
+    };
 
     let index = RTree::bulk_load(
         headers
@@ -269,25 +387,31 @@ fn mapping_from_headers(
             .collect(),
     );
     // Preserve the original pair order and strict overlap test.
-    for (i, ih) in headers.iter().enumerate() {
-        mapping.entry(InputFileIndex(i)).or_default();
+    for (i, ih) in headers.iter().enumerate().take(last_target + 1) {
+        if targets[i] {
+            mapping.entry(InputFileIndex(i)).or_default();
+        }
         let padded_bounds = ih.header.bounds.expand(padding);
         let mut candidates: Vec<_> = index
             .locate_in_envelope_intersecting(&envelope(&padded_bounds))
             .map(|entry| entry.index)
-            .filter(|&j| j > i)
+            .filter(|&j| j > i && (targets[i] || targets[j]))
             .collect();
         candidates.sort_unstable();
         for j in candidates {
             if headers[j].header.bounds.overlaps(&padded_bounds) {
-                mapping
-                    .entry(InputFileIndex(i))
-                    .or_default()
-                    .insert(InputFileIndex(j));
-                mapping
-                    .entry(InputFileIndex(j))
-                    .or_default()
-                    .insert(InputFileIndex(i));
+                if targets[i] {
+                    mapping
+                        .entry(InputFileIndex(i))
+                        .or_default()
+                        .insert(InputFileIndex(j));
+                }
+                if targets[j] {
+                    mapping
+                        .entry(InputFileIndex(j))
+                        .or_default()
+                        .insert(InputFileIndex(i));
+                }
             }
         }
     }
@@ -551,9 +675,15 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(mapping_from_headers(&inputs, padding), expected);
+            assert_eq!(
+                mapping_from_headers(&inputs, padding, &vec![true; inputs.len()]),
+                expected
+            );
+            let targets: Vec<_> = (0..inputs.len()).map(|i| i % 7 == 0).collect();
+            expected.retain(|index, _| targets[index.0]);
+            assert_eq!(mapping_from_headers(&inputs, padding, &targets), expected);
         }
-        assert!(mapping_from_headers(&[], 1.0).is_empty());
+        assert!(mapping_from_headers(&[], 1.0, &[]).is_empty());
     }
 
     #[test]

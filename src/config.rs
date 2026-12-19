@@ -8,6 +8,8 @@ pub struct Config {
     pub processes: u64,
     /// Number of threads used to route one decoded point chunk to its dependent tiles.
     pub extract_threads: usize,
+    /// Maximum concurrent LAS/LAZ header readers during batch startup.
+    pub batch_header_threads: usize,
     pub batch_point_memory_bytes: usize,
     pub las_header_warning_tolerance: f64,
     pub raster_max_extent: f64,
@@ -254,6 +256,10 @@ impl Config {
         let pnorthlineswidth: usize = parse_typed(gs, "northlineswidth", 0)?;
 
         let processes: u64 = parse_typed(gs, "processes", 2)?;
+        let batch_header_threads: usize = parse_typed(gs, "batch_header_threads", 1)?;
+        if !(1..=16).contains(&batch_header_threads) {
+            return Err("Value of `batch_header_threads` must be between 1 and 16".into());
+        }
         let extract_threads: usize = parse_typed(gs, "extract_threads", 1)?;
         if !(1..=64).contains(&extract_threads) {
             return Err("Value of `extract_threads` must be between 1 and 64".into());
@@ -482,6 +488,7 @@ impl Config {
         Ok(Self {
             batch,
             processes,
+            batch_header_threads,
             extract_threads,
             batch_point_memory_bytes,
             las_header_warning_tolerance,
@@ -592,6 +599,8 @@ mod test {
             ("thresold1", "1|2"),
             ("greenshades", "0.1|broken"),
             ("processes", "two"),
+            ("batch_header_threads", "0"),
+            ("batch_header_threads", "17"),
             ("scalefactor", "invalid"),
             ("scalefactor", "NaN"),
             ("las_header_warning_tolerance", "-1"),
@@ -670,6 +679,7 @@ mod test {
             .filter(|line| {
                 ![
                     "processes",
+                    "batch_header_threads",
                     "savetempfiles",
                     "savetempfolders",
                     "batch",
@@ -688,6 +698,7 @@ mod test {
 
         let config = Config::from_file(&path).unwrap();
         assert_eq!(config.processes, 2);
+        assert_eq!(config.batch_header_threads, 1);
         assert_eq!(config.las_header_warning_tolerance, 1.0);
         assert!(!config.savetempfiles);
         assert!(!config.savetempfolders);
