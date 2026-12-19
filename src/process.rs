@@ -141,27 +141,11 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Sync + Clone + 'static>
     } else {
         None
     };
-    // first unzip all zip files (if any) to a temporary folder, so that the threads can access the
-    // shapefiles without having to worry about unzipping them in parallel
-    let shapefiletmpdir = PathBuf::from("temp_shapefiles");
-    fs.create_dir_all(&shapefiletmpdir)
-        .context("Could not create temporary folder for shapefiles")?;
-    if !zip_files.is_empty() {
-        if !cfg!(feature = "shapefile") {
-            anyhow::bail!(SHAPEFILE_FEATURE_DISABLED);
-        }
-        #[cfg(feature = "shapefile")]
-        crate::shapefile::unzip_shapefiles(&fs, zip_files)
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    }
-
     // TODO: this is hard-coded but should maybe be configurable?
     let padding = TILE_EXTRACTION_PADDING_M;
 
     // folder where we store temporary extracted files to process later
     let staging_folder = Path::new("temp_staging");
-    fs.create_dir_all(staging_folder)
-        .context("Could not create staging folder")?;
 
     let timing = Timing::start_now("create_plan");
     let mut plan = crate::plan::Plan::new_from_input_files(
@@ -184,6 +168,22 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Sync + Clone + 'static>
         return Ok(());
     }
 
+    // first unzip all zip files (if any) to a temporary folder, so that the threads can access the
+    // shapefiles without having to worry about unzipping them in parallel
+    let shapefiletmpdir = PathBuf::from("temp_shapefiles");
+    fs.create_dir_all(&shapefiletmpdir)
+        .context("Could not create temporary folder for shapefiles")?;
+    if !zip_files.is_empty() {
+        if !cfg!(feature = "shapefile") {
+            anyhow::bail!(SHAPEFILE_FEATURE_DISABLED);
+        }
+        #[cfg(feature = "shapefile")]
+        crate::shapefile::unzip_shapefiles(&fs, zip_files)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    }
+
+    fs.create_dir_all(staging_folder)
+        .context("Could not create staging folder")?;
     let plan = Arc::new(plan);
 
     // make sure the output directory exists

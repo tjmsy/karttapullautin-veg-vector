@@ -285,6 +285,17 @@ fn main() {
 
     let batch: bool = config.batch;
 
+    if command == "batch-targets" && (!batch || args.len() != 1) {
+        eprintln!("usage: pullauta batch-targets <filename-list> (requires batch=1)");
+        std::process::exit(1);
+    }
+    if (command.is_empty() || command == "batch-targets") && batch {
+        let targets_file = (command == "batch-targets").then(|| args[0].as_str());
+        run_batch(config, targets_file);
+        return;
+    }
+
+
     let tmpfolder = PathBuf::from(format!("temp{thread}"));
     cli_result("temporary directory", fs::create_dir_all(&tmpfolder));
 
@@ -679,62 +690,6 @@ fn main() {
         );
         return;
     }
-    if command == "batch-targets" && (!batch || args.len() != 1) {
-        eprintln!("usage: pullauta batch-targets <filename-list> (requires batch=1)");
-        std::process::exit(1);
-    }
-    if (command.is_empty() || command == "batch-targets") && batch {
-        let Config { lazfolder, .. } = &*config;
-        let targets = args
-            .first()
-            .filter(|_| command == "batch-targets")
-            .map(|path| {
-                fs::read_to_string(path).unwrap_or_else(|error| {
-                    eprintln!("batch-targets: cannot read {path}: {error}");
-                    std::process::exit(1);
-                })
-            });
-        let targets = targets.as_deref().map(|names| {
-            names
-                .lines()
-                .filter(|line| !line.is_empty())
-                .collect::<Vec<_>>()
-        });
-
-        let mut zip_files: Vec<String> = Vec::new();
-        for path in cli_result("batch", fs.list(lazfolder)) {
-            if let Some(extension) = path.extension()
-                && extension == "zip"
-            {
-                zip_files.push(path.to_string_lossy().into_owned());
-            }
-        }
-
-        if config.experimental_use_in_memory_fs {
-            let fs = MemoryFileSystem::new();
-            cli_result("batch", load_batch_into_memory(&fs, &config));
-
-            pullauta::process::launch_threads_for_targets(
-                fs.clone(),
-                config.clone(),
-                &zip_files,
-                targets.as_deref(),
-            )
-            .unwrap_or_else(batch_failed);
-
-            cli_result("batch", save_memory_batch(&fs, &config));
-        } else {
-            pullauta::process::launch_threads_for_targets(
-                fs,
-                config,
-                &zip_files,
-                targets.as_deref(),
-            )
-            .unwrap_or_else(batch_failed);
-        }
-        return;
-    }
-
     if command_lowercase.ends_with(".zip") {
         let mut zips: Vec<String> = vec![command];
         zips.extend(args);
@@ -791,6 +746,39 @@ fn main() {
     }
 }
 
+/// Set up the selected batch filesystem and launch the processing plan.
+fn run_batch(config: Arc<Config>, targets_file: Option<&str>) {
+    let fs = pullauta::io::fs::local::LocalFileSystem;
+    let targets = targets_file.map(|path| {
+        fs::read_to_string(path).unwrap_or_else(|error| {
+            eprintln!("batch-targets: cannot read {path}: {error}");
+            std::process::exit(1);
+        })
+    });
+    let targets = targets.as_deref().map(|names| {
+        names.lines().filter(|line| !line.is_empty()).collect::<Vec<_>>()
+    });
+
+    let mut zip_files = Vec::new();
+    for path in cli_result("batch", fs.list(&config.lazfolder)) {
+        if path.extension().is_some_and(|extension| extension == "zip") {
+            zip_files.push(path.to_string_lossy().into_owned());
+        }
+    }
+
+    if config.experimental_use_in_memory_fs {
+        let fs = MemoryFileSystem::new();
+        cli_result("batch", load_batch_into_memory(&fs, &config));
+        pullauta::process::launch_threads_for_targets(
+            fs.clone(), config.clone(), &zip_files, targets.as_deref(),
+        ).unwrap_or_else(batch_failed);
+        cli_result("batch", save_memory_batch(&fs, &config));
+    } else {
+        pullauta::process::launch_threads_for_targets(
+            fs, config, &zip_files, targets.as_deref(),
+        ).unwrap_or_else(batch_failed);
+    }
+}
 /// The stored name has to keep the suffix `process_tile` uses to choose a reader.
 /// `.xyz.bin` is two suffixes; `Path::extension` would leave only `.bin`.
 fn memory_input_path(command: &str) -> PathBuf {

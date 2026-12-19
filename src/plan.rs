@@ -4,6 +4,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use anyhow::Context;
+use rstar::{AABB, RTree, RTreeObject};
 use rustc_hash::FxHashMap as HashMap;
 use rustc_hash::FxHashSet as HashSet;
 
@@ -39,65 +40,31 @@ impl Plan {
         staging_folder: &Path,
         padding: f64,
     ) -> anyhow::Result<Self> {
-        // list all the files that we have to process
-        let mut laz_files: Vec<PathBuf> = Vec::new();
-        for path in fs.list(input_folder).context("listing input files")? {
-            if let Some(extension) = path.extension()
-                && (extension == "laz" || extension == "las")
-            {
-                laz_files.push(path);
-            }
-        }
-
-        // sort for deterministic processing order (not strictly needed, but makes it easier to debug and test)
-        laz_files.sort();
-
+        let laz_files = discover_las_files(&fs, input_folder)?;
+        log::info!("Reading headers for {} input files", laz_files.len());
         let mut input_files: Vec<InputFile> = Vec::with_capacity(laz_files.len());
         for path in laz_files {
-            let output_path = PathBuf::from(output_folder)
-                .join(path.file_name().context("input filename")?)
-                .with_extension("png");
-
-            let staging_path = PathBuf::from(staging_folder)
-                .join(path.file_name().context("input filename")?)
-                .with_extension("xyz.bin");
-
-            let mut file = fs
-                .open(&path)
-                .with_context(|| format!("opening {}", path.display()))?;
-            let header = las::raw::Header::read_from(&mut file)
-                .with_context(|| format!("reading LAS header for {}", path.display()))?;
-            let header: Header = header.into();
-            header
-                .bounds
-                .validate(f64::MAX)
-                .with_context(|| format!("validating LAS header for {}", path.display()))?;
-            log::debug!(
-                "Reading file header: {:?} -> {:?}",
-                path.file_name(),
-                header
-            );
-
-            input_files.push(InputFile {
-                path,
-                output_path,
-                staging_path,
-                header,
-            })
+            input_files.push(read_input_file(&fs, path, output_folder, staging_folder)?);
         }
 
-        let mut mapping = mapping_from_headers(&input_files, padding);
-
-        // now check if their corresponding output files already exist, and if so, skip them
+        // Existing outputs do not need a target mapping, but their inputs can
+        // still supply neighboring points to unfinished targets.
         let mut files_to_process: Vec<InputFileIndex> = Vec::with_capacity(input_files.len());
         for (i, input_file) in input_files.iter().enumerate() {
             if !fs.exists(&input_file.output_path) {
                 files_to_process.push(InputFileIndex(i));
-            } else {
-                // drop it from the mapping, so that we don't process it or its dependencies when not needed
-                mapping.remove(&InputFileIndex(i));
             }
         }
+        let mut mapping = if files_to_process.is_empty() {
+            HashMap::default()
+        } else {
+            mapping_from_headers(&input_files, padding)
+        };
+        let mut pending = vec![false; input_files.len()];
+        for index in &files_to_process {
+            pending[index.0] = true;
+        }
+        mapping.retain(|index, _| pending[index.0]);
 
         log::info!(
             "Found {} input files, {} of which need to be processed",
@@ -200,6 +167,88 @@ impl Plan {
     }
 }
 
+/// List LAS/LAZ inputs in a stable order and check for conflicting output names.
+fn discover_las_files(fs: &impl FileSystem, folder: &str) -> anyhow::Result<Vec<PathBuf>> {
+    let mut paths: Vec<_> = fs
+        .list(folder)
+        .context("listing input files")?
+        .into_iter()
+        .filter(|path| {
+            path.extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| {
+                    extension.eq_ignore_ascii_case("las") || extension.eq_ignore_ascii_case("laz")
+                })
+        })
+        .collect();
+    paths.sort();
+    let mut outputs = HashMap::default();
+    for path in &paths {
+        let name = path.file_name().context("input filename")?;
+        let output = PathBuf::from(name).with_extension("png");
+        let key = output.to_string_lossy().to_lowercase();
+        if let Some(previous) = outputs.insert(key, path) {
+            anyhow::bail!(
+                "LAS/LAZ inputs share an output name: {} and {}",
+                previous.display(),
+                path.display()
+            );
+        }
+    }
+    Ok(paths)
+}
+
+fn read_input_file(
+    fs: &impl FileSystem,
+    path: PathBuf,
+    output_folder: &str,
+    staging_folder: &Path,
+) -> anyhow::Result<InputFile> {
+    let name = path.file_name().context("input filename")?;
+    let output_path = PathBuf::from(output_folder)
+        .join(name)
+        .with_extension("png");
+    let staging_path = staging_folder.join(name).with_extension("xyz.bin");
+    let mut file = fs
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    let header: Header = las::raw::Header::read_from(&mut file)
+        .with_context(|| format!("reading LAS header for {}", path.display()))?
+        .into();
+    header
+        .bounds
+        .validate(f64::MAX)
+        .with_context(|| format!("validating LAS header for {}", path.display()))?;
+    log::debug!(
+        "Reading file header: {:?} -> {:?}",
+        path.file_name(),
+        header
+    );
+    Ok(InputFile {
+        path,
+        output_path,
+        staging_path,
+        header,
+    })
+}
+
+struct IndexedBounds {
+    index: usize,
+    envelope: AABB<[f64; 2]>,
+}
+
+impl RTreeObject for IndexedBounds {
+    type Envelope = AABB<[f64; 2]>;
+
+    fn envelope(&self) -> Self::Envelope {
+        self.envelope
+    }
+}
+
+fn envelope(bounds: &Rect) -> AABB<[f64; 2]> {
+    AABB::from_corners([bounds.minx, bounds.miny], [bounds.maxx, bounds.maxy])
+}
+
 /// Create a mapping of which files are dependent on which other files, based on their headers and a padding value.
 fn mapping_from_headers(
     headers: &[InputFile],
@@ -207,17 +256,28 @@ fn mapping_from_headers(
 ) -> HashMap<InputFileIndex, HashSet<InputFileIndex>> {
     let mut mapping: HashMap<InputFileIndex, HashSet<InputFileIndex>> = HashMap::default();
 
-    // This is now O(n^2) but we expect n to be small, and it is simpler to
-    // implement than a spatial index. Check each pair only once because the
-    // overlap relation is symmetric when both bounds use the same padding.
+    let index = RTree::bulk_load(
+        headers
+            .iter()
+            .enumerate()
+            .map(|(index, input)| IndexedBounds {
+                index,
+                envelope: envelope(&input.header.bounds),
+            })
+            .collect(),
+    );
+    // Preserve the original pair order and strict overlap test.
     for (i, ih) in headers.iter().enumerate() {
-        // make sure each file is represented in the mapping, even if there
-        // are no neighboring files (eg. if the set is empty)
         mapping.entry(InputFileIndex(i)).or_default();
-
         let padded_bounds = ih.header.bounds.expand(padding);
-        for (j, jh) in headers.iter().enumerate().skip(i + 1) {
-            if jh.header.bounds.overlaps(&padded_bounds) {
+        let mut candidates: Vec<_> = index
+            .locate_in_envelope_intersecting(&envelope(&padded_bounds))
+            .map(|entry| entry.index)
+            .filter(|&j| j > i)
+            .collect();
+        candidates.sort_unstable();
+        for j in candidates {
+            if headers[j].header.bounds.overlaps(&padded_bounds) {
                 mapping
                     .entry(InputFileIndex(i))
                     .or_default()
@@ -439,6 +499,78 @@ impl Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spatial_mapping_matches_pairwise_overlap() {
+        let mut seed = 17_u64;
+        let mut random = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 33) % 1000) as f64
+        };
+        let mut bounds = vec![
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            Rect::new(10.0, 0.0, 20.0, 10.0),
+            Rect::new(11.0, 0.0, 21.0, 10.0),
+            Rect::new(5.0, 5.0, 5.0, 5.0),
+        ];
+        for _ in 0..250 {
+            let x = random();
+            let y = random();
+            bounds.push(Rect::new(x, y, x + random() / 20.0, y + random() / 20.0));
+        }
+        let inputs: Vec<_> = bounds
+            .iter()
+            .enumerate()
+            .map(|(i, bounds)| InputFile {
+                path: PathBuf::from(format!("{i}.las")),
+                output_path: PathBuf::new(),
+                staging_path: PathBuf::new(),
+                header: Header {
+                    bounds: bounds.clone(),
+                    xy_quantization: [0.0; 2],
+                    n_points: 0,
+                },
+            })
+            .collect();
+        for padding in [0.0, 1.0, 40.0] {
+            let mut expected: HashMap<InputFileIndex, HashSet<InputFileIndex>> = HashMap::default();
+            for (i, a) in bounds.iter().enumerate() {
+                expected.entry(InputFileIndex(i)).or_default();
+                for (j, b) in bounds.iter().enumerate().skip(i + 1) {
+                    if b.overlaps(&a.expand(padding)) {
+                        expected
+                            .entry(InputFileIndex(i))
+                            .or_default()
+                            .insert(InputFileIndex(j));
+                        expected
+                            .entry(InputFileIndex(j))
+                            .or_default()
+                            .insert(InputFileIndex(i));
+                    }
+                }
+            }
+            assert_eq!(mapping_from_headers(&inputs, padding), expected);
+        }
+        assert!(mapping_from_headers(&[], 1.0).is_empty());
+    }
+
+    #[test]
+    fn discovery_accepts_uppercase_extensions_and_rejects_output_collisions() {
+        use crate::io::fs::memory::MemoryFileSystem;
+
+        let fs = MemoryFileSystem::new();
+        fs.create_dir_all("input").unwrap();
+        for path in ["input/b.LAZ", "input/a.las", "input/notes.txt"] {
+            drop(fs.create(path).unwrap());
+        }
+        assert_eq!(
+            discover_las_files(&fs, "input").unwrap(),
+            [PathBuf::from("input/a.las"), PathBuf::from("input/b.LAZ")]
+        );
+        drop(fs.create("input/A.LAZ").unwrap());
+        let error = discover_las_files(&fs, "input").unwrap_err();
+        assert!(error.to_string().contains("share an output name"));
+    }
 
     #[derive(Debug, PartialEq, Eq)]
     struct OperationSummary {
