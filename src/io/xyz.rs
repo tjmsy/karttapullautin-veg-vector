@@ -126,6 +126,7 @@ impl<W: Write + Seek> XyzInternalWriter<W> {
         // seek to the beginning of the file and write the number of records
         inner.seek(std::io::SeekFrom::Start(XYZ_MAGIC.len() as u64))?;
         self.records_written.to_bytes(&mut inner)?;
+        inner.flush()?;
 
         // log statistics about the written records
         if let Some(start) = self.start
@@ -291,6 +292,34 @@ mod test {
         fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
             self.0.seek(position)
         }
+    }
+
+    struct FailedFlush(Cursor<Vec<u8>>);
+
+    impl Write for FailedFlush {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("simulated flush failure"))
+        }
+    }
+
+    impl Seek for FailedFlush {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            self.0.seek(position)
+        }
+    }
+
+    #[test]
+    fn finishing_reports_flush_failures() {
+        let mut writer = XyzInternalWriter::new(FailedFlush(Cursor::new(Vec::new())));
+        writer.write_records(&[XyzRecord::default()]).unwrap();
+        assert_eq!(
+            writer.finish().err().unwrap().to_string(),
+            "simulated flush failure"
+        );
     }
 
     #[test]
