@@ -906,6 +906,7 @@ fn prepare_tile_points(
     prepared_in_place: bool,
     bounds: Option<contours::PointBounds>,
     has_staged_points: bool,
+    max_reused_points: usize,
 ) -> anyhow::Result<(Option<contours::PointBounds>, Option<Vec<XyzRecord>>)> {
     let filename = input_file
         .file_name()
@@ -919,7 +920,10 @@ fn prepare_tile_points(
     // When the copy fits, later stages reuse those points and skip that read.
     let mut converted_bounds = None;
     let mut expected_bounds = None;
-    let mut reused_points = ReusedPoints::new();
+    let mut reused_points = ReusedPoints {
+        max_points: max_reused_points,
+        ..ReusedPoints::new()
+    };
     // Points kept in memory never need the temporary cloud. The file is opened
     // on the first point that no longer fits.
     let mut cloud_writer: Option<XyzInternalWriter<_>> = None;
@@ -1361,6 +1365,7 @@ fn process_tile_inner(
         prepared_in_place,
         bounds,
         staged_points.is_some(),
+        ReusedPoints::new().max_points,
     )?;
 
     let &Config {
@@ -2060,6 +2065,47 @@ mod tests {
     }
 
     #[test]
+    fn cloud_preparation_spills_only_after_the_reuse_limit() {
+        use crate::io::xyz::XyzInternalReader;
+        use std::path::Path;
+
+        let config = crate::config::Config::load_or_create_default().unwrap();
+        for count in [2, 3] {
+            let fs = MemoryFileSystem::new();
+            let input = Path::new("sheet.xyz");
+            let mut source = fs.create(input).unwrap();
+            for i in 0..count {
+                writeln!(source, "{i} 0 1.5 2 1 1").unwrap();
+            }
+            drop(source);
+            let temp = Path::new("temp");
+            fs.create_dir_all(temp).unwrap();
+            let (bounds, retained) =
+                super::prepare_tile_points(&fs, &config, temp, input, false, None, false, 2)
+                    .unwrap();
+            assert!(bounds.is_some());
+            let cloud = temp.join("xyztemp.xyz.bin");
+            if count == 2 {
+                assert_eq!(retained.unwrap().len(), 2);
+                assert!(!fs.exists(&cloud));
+            } else {
+                assert!(retained.is_none());
+                let mut reader = XyzInternalReader::new(fs.open(&cloud).unwrap()).unwrap();
+                let mut records = Vec::new();
+                while let Some(chunk) = reader.next_chunk().unwrap() {
+                    records.extend_from_slice(chunk);
+                }
+                assert_eq!(records.len(), 3);
+                assert_eq!(
+                    records.iter().map(|r| r.x).collect::<Vec<_>>(),
+                    vec![0.0, 1.0, 2.0]
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "512 MiB point cloud stress test; run with --ignored"]
     fn a_cloud_within_the_reuse_limit_is_never_written_out() {
         use crate::config::Config;
         use crate::contours::REUSABLE_POINT_MAX_BYTES;
