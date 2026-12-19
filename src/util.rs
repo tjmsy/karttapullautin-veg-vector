@@ -165,6 +165,7 @@ pub fn make_bounded_queue<T>(capacity: usize) -> (Producer<T>, Consumer<T>) {
         inner: Mutex::new(InnerMut {
             queue: VecDeque::new(),
             has_closed: false,
+            consumers: 1,
         }),
         capacity,
         var_has_items: Condvar::new(),
@@ -189,6 +190,7 @@ struct Inner<T> {
 struct InnerMut<T> {
     queue: VecDeque<T>,
     has_closed: bool,
+    consumers: usize,
 }
 
 pub struct Producer<T> {
@@ -196,16 +198,25 @@ pub struct Producer<T> {
 }
 
 impl<T> Producer<T> {
-    /// Pushes an item to the queue. Blocks if the queue is at capacity until space is available.
+    /// Waits for space or drops the item if all consumers have disconnected.
     pub fn push(&self, item: T) {
+        self.push_if_connected(item);
+    }
+
+    /// Waits for space. Returns false if all consumers have disconnected.
+    pub(crate) fn push_if_connected(&self, item: T) -> bool {
         let start = Instant::now();
         let mut inner = self.inner.inner.lock().unwrap();
-        while inner.queue.len() >= self.inner.capacity {
+        while inner.consumers > 0 && inner.queue.len() >= self.inner.capacity {
             inner = self.inner.var_has_space.wait(inner).unwrap();
+        }
+        if inner.consumers == 0 {
+            return false;
         }
         inner.queue.push_back(item);
         self.inner.var_has_items.notify_one();
         log::debug!("Waited {:.2?} to push item to queue", start.elapsed());
+        true
     }
 }
 
@@ -223,8 +234,22 @@ pub struct Consumer<T> {
 
 impl<T> Clone for Consumer<T> {
     fn clone(&self) -> Self {
+        self.inner.inner.lock().unwrap().consumers += 1;
         Self {
             inner: self.inner.clone(),
+        }
+    }
+}
+
+impl<T> Drop for Consumer<T> {
+    fn drop(&mut self) {
+        let mut inner = self.inner.inner.lock().unwrap();
+        inner.consumers -= 1;
+        if inner.consumers == 0 {
+            let abandoned = std::mem::take(&mut inner.queue);
+            self.inner.var_has_space.notify_all();
+            drop(inner);
+            drop(abandoned);
         }
     }
 }
@@ -252,6 +277,21 @@ impl<T> Consumer<T> {
 mod tests {
     use super::*;
     use std::thread;
+
+    #[test]
+    fn dropping_the_last_consumer_releases_a_blocked_producer() {
+        let (producer, consumer) = make_bounded_queue(1);
+        assert!(producer.push_if_connected(1));
+        let (done, result) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || done.send(producer.push_if_connected(2)).unwrap());
+        drop(consumer);
+        assert!(
+            !result
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap()
+        );
+        worker.join().unwrap();
+    }
 
     #[test]
     fn test_queue() {

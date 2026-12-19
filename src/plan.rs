@@ -110,47 +110,55 @@ impl Plan {
         let input_files = read_headers(&fs, laz_files, output_folder, staging_folder)?;
         let header_time = started.elapsed();
 
+        let started = Instant::now();
+        let selected = selection
+            .targets
+            .map(|names| select_targets(&input_files, names))
+            .transpose()?;
+        let target_selection_time = started.elapsed();
+
         // Existing outputs do not need a target mapping, but their inputs can
         // still supply neighboring points to unfinished targets.
         let started = Instant::now();
         let mut files_to_process: Vec<InputFileIndex> = Vec::with_capacity(input_files.len());
         for (i, input_file) in input_files.iter().enumerate() {
-            if !fs.exists(&input_file.output_path) {
-                files_to_process.push(InputFileIndex(i));
+            let index = InputFileIndex(i);
+            if selected
+                .as_ref()
+                .is_none_or(|targets| targets.contains(&index))
+                && !fs.exists(&input_file.output_path)
+            {
+                files_to_process.push(index);
             }
         }
         let output_check_time = started.elapsed();
         let started = Instant::now();
-        let pending_count = files_to_process.len();
-        let mut plan = Self {
-            input_files,
-            files_to_process,
-            mapping: HashMap::default(),
-        };
-        if let Some(targets) = selection.targets {
-            plan.retain_targets(targets)?;
-        }
-        let mut pending = vec![false; plan.input_files.len()];
-        for index in &plan.files_to_process {
+        let mut pending = vec![false; input_files.len()];
+        for index in &files_to_process {
             pending[index.0] = true;
         }
-        plan.mapping = mapping_from_headers(&plan.input_files, padding, &pending);
+        let mapping = mapping_from_headers(&input_files, padding, &pending);
         let neighbor_time = started.elapsed();
 
         log::info!(
-            "[batch startup] discovery_ms={} headers_ms={} output_check_ms={} neighbors_ms={}",
+            "[batch startup] discovery_ms={} headers_ms={} output_check_ms={} neighbors_ms={} target_selection_ms={}",
             discovery_time.as_millis(),
             header_time.as_millis(),
             output_check_time.as_millis(),
             neighbor_time.as_millis(),
+            target_selection_time.as_millis(),
         );
         log::info!(
             "Found {} input files, {} of which need to be processed",
-            plan.input_files.len(),
-            pending_count
+            input_files.len(),
+            files_to_process.len()
         );
 
-        Ok(plan)
+        Ok(Self {
+            input_files,
+            files_to_process,
+            mapping,
+        })
     }
 
     pub fn get_input_file(&self, index: InputFileIndex) -> &InputFile {
@@ -196,49 +204,47 @@ impl Plan {
         Ok(())
     }
 
-    /// Keep all LAS/LAZ sources available for extraction, but produce only the requested sheets.
-    pub(crate) fn retain_targets(&mut self, names: &[&str]) -> anyhow::Result<()> {
-        anyhow::ensure!(!names.is_empty(), "batch target list is empty");
-        let mut targets = HashSet::default();
-        for name in names {
-            anyhow::ensure!(targets.insert(*name), "duplicate batch target: {name}");
-        }
-        let mut outputs = HashSet::default();
-        let mut selected = HashSet::default();
-        for (index, input) in self.input_files.iter().enumerate() {
-            anyhow::ensure!(
-                outputs.insert(input.output_path.to_string_lossy().to_lowercase()),
-                "LAS/LAZ inputs share an output name: {}",
-                input.output_path.display()
-            );
-            if let Some(name) = input.path.file_name().and_then(|name| name.to_str())
-                && targets.remove(name)
-            {
-                selected.insert(InputFileIndex(index));
-            }
-        }
-        anyhow::ensure!(
-            targets.is_empty(),
-            "batch targets not found in LAS/LAZ input: {}",
-            names
-                .iter()
-                .copied()
-                .filter(|name| targets.contains(name))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        self.files_to_process
-            .retain(|index| selected.contains(index));
-        self.mapping.retain(|index, _| selected.contains(index));
-        Ok(())
-    }
-
     pub fn naive_planner(&self) -> Box<dyn Planner> {
         Box::new(NaivePlanner::new(self.mapping.clone()))
     }
     pub fn extract_once_planner(&self) -> Box<dyn Planner> {
         Box::new(ExtractOncePlanner::new(self.mapping.clone()))
     }
+
+    pub(crate) fn take_extract_once_planner(&mut self) -> impl Planner + use<> {
+        ExtractOncePlanner::new(std::mem::take(&mut self.mapping))
+    }
+}
+
+/// Resolve output targets while keeping every input eligible as a neighboring source.
+fn select_targets(
+    input_files: &[InputFile],
+    names: &[&str],
+) -> anyhow::Result<HashSet<InputFileIndex>> {
+    anyhow::ensure!(!names.is_empty(), "batch target list is empty");
+    let mut targets = HashSet::default();
+    for name in names {
+        anyhow::ensure!(targets.insert(*name), "duplicate batch target: {name}");
+    }
+    let mut selected = HashSet::default();
+    for (index, input) in input_files.iter().enumerate() {
+        if let Some(name) = input.path.file_name().and_then(|name| name.to_str())
+            && targets.remove(name)
+        {
+            selected.insert(InputFileIndex(index));
+        }
+    }
+    anyhow::ensure!(
+        targets.is_empty(),
+        "batch targets not found in LAS/LAZ input: {}",
+        names
+            .iter()
+            .copied()
+            .filter(|name| targets.contains(name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    Ok(selected)
 }
 
 /// List LAS/LAZ inputs in a stable order and check for conflicting output names.
@@ -761,7 +767,7 @@ mod tests {
 
     #[test]
     fn target_selection_keeps_extraction_from_unselected_neighbours() {
-        let input_files = ["target", "context"]
+        let input_files: Vec<_> = ["target", "context"]
             .into_iter()
             .map(|name| InputFile {
                 path: PathBuf::from(format!("input/{name}.las")),
@@ -774,18 +780,13 @@ mod tests {
                 },
             })
             .collect();
-        let mut plan = Plan {
-            input_files,
-            files_to_process: vec![InputFileIndex(0), InputFileIndex(1)],
-            mapping: convert(HashMap::from_iter([
-                (0, HashSet::from_iter([1])),
-                (1, HashSet::from_iter([0])),
-            ])),
-        };
-        assert!(plan.retain_targets(&["missing.las"]).is_err());
-        plan.retain_targets(&["target.las"]).unwrap();
-        assert_eq!(plan.files_to_process(), &[InputFileIndex(0)]);
-        let ops = summarize_operations(ExtractOncePlanner::new(plan.mapping));
+        assert!(select_targets(&input_files, &["missing.las"]).is_err());
+        let selected = select_targets(&input_files, &["target.las"]).unwrap();
+        let targets: Vec<_> = (0..input_files.len())
+            .map(|i| selected.contains(&InputFileIndex(i)))
+            .collect();
+        let mapping = mapping_from_headers(&input_files, 1.0, &targets);
+        let ops = summarize_operations(ExtractOncePlanner::new(mapping));
         assert_eq!(
             ops.extract_counts,
             HashMap::from_iter([

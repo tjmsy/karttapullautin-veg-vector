@@ -67,6 +67,25 @@ fn batch_startup_reports_inputs_and_skips_existing_outputs() {
         assert!(stderr.contains("[batch startup] discovery_ms="), "{stderr}");
         assert!(!run.0.join("temp").exists());
     }
+
+    fs::copy(
+        run.0.join("input/sheet.las"),
+        run.0.join("input/context.las"),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_pullauta"))
+        .current_dir(&run.0)
+        .env("RUST_LOG", "info")
+        .args(["batch-targets", "targets.txt"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("Found 2 input files, 0 of which need to be processed"),
+        "{stderr}"
+    );
+    assert!(!run.0.join("temp_staging").exists());
 }
 
 #[test]

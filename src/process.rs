@@ -36,6 +36,7 @@ use crate::palette::{BLACK_LUMA, TRANSPARENT_BLACK_RGBA, TRANSPARENT_WHITE_RGBA,
 use crate::plan::InputFileIndex;
 use crate::plan::Operation;
 use crate::plan::Plan;
+use crate::plan::Planner;
 use crate::plan::Rect;
 use crate::raster_limits::RasterSize;
 use crate::render;
@@ -160,7 +161,7 @@ pub fn launch_threads_for_targets_with_inputs<F: FileSystem + Send + Sync + Clon
     let staging_folder = Path::new("temp_staging");
 
     let timing = Timing::start_now("create_plan");
-    let plan = crate::plan::Plan::new_from_input_files_with_threads(
+    let mut plan = crate::plan::Plan::new_from_input_files_with_threads(
         fs.clone(),
         &config.lazfolder,
         &config.batchoutfolder,
@@ -195,6 +196,7 @@ pub fn launch_threads_for_targets_with_inputs<F: FileSystem + Send + Sync + Clon
 
     fs.create_dir_all(staging_folder)
         .context("Could not create staging folder")?;
+    let mut planner = plan.take_extract_once_planner();
     let plan = Arc::new(plan);
 
     // make sure the output directory exists
@@ -203,6 +205,7 @@ pub fn launch_threads_for_targets_with_inputs<F: FileSystem + Send + Sync + Clon
 
     // we only need to launch maximum as many threads as there are files to process
     let num_threads = config.processes.min(plan.files_to_process().len() as u64) as usize;
+    anyhow::ensure!(num_threads > 0, "batch requires at least one processing worker");
 
     // Create a queue where we send the files that are ready to process to the worker threads.
     // Bound it based on the number of threads so that we cannot have too many files converted
@@ -228,13 +231,12 @@ pub fn launch_threads_for_targets_with_inputs<F: FileSystem + Send + Sync + Clon
             .context("Could not spawn worker thread")?;
         handles.push(handle);
     }
+    drop(rx);
 
     let mut direct_tiles = 0;
     let mut spilled_tiles = 0;
     let mut spilled_payload_bytes = 0;
     let extraction_result = (|| -> anyhow::Result<()> {
-        let mut planner = plan.extract_once_planner();
-
         let mut writers: HashMap<InputFileIndex, PointStage<_>> = HashMap::default();
         let mut bounds_by_tile: HashMap<InputFileIndex, contours::PointBounds> = HashMap::default();
 
@@ -542,11 +544,14 @@ pub fn launch_threads_for_targets_with_inputs<F: FileSystem + Send + Sync + Clon
                         // finally post output file for processing!
                         // This will block the main thread if the queue is full to provide backpressure.
                         let queue_started = profile_extract.then(Instant::now);
-                        tx.push(PreparedTile {
+                        if !tx.push_if_connected(PreparedTile {
                             tile,
                             bounds: Some(bounds),
                             points,
-                        });
+                        }) {
+                            // Joining the workers below reports the original failure.
+                            return Ok(());
+                        }
                         if let Some(started) = finalize_started {
                             debug!(
                                 "[extract profile] staged_tile={tile:?} bytes={} finalize={:.3?} queue_wait={:.3?} total={:.3?}",
@@ -1069,7 +1074,7 @@ fn prepare_tile_points(
         if prepared_in_place {
             anyhow::ensure!(input_file == target_file, "prepared input path mismatch");
             debug!("Using prepared input file in place");
-        } else {
+        } else if input_file != target_file {
             info!("Copying input file");
             fs.copy(input_file, &target_file)?;
         }
@@ -2115,10 +2120,14 @@ mod tests {
         use std::path::Path;
 
         let config = crate::config::Config::load_or_create_default().unwrap();
-        for count in [2, 3] {
+        for (count, in_place) in [(2, false), (3, false), (2, true)] {
             let fs = MemoryFileSystem::new();
             fs.create_dir_all(Path::new("temp")).unwrap();
-            let input = Path::new("sheet.xyz.bin");
+            let input = if in_place {
+                Path::new("temp/xyztemp.xyz.bin")
+            } else {
+                Path::new("sheet.xyz.bin")
+            };
             let mut writer = XyzInternalWriter::new(fs.create(input).unwrap());
             writer
                 .write_records(&vec![XyzRecord::default(); count])
