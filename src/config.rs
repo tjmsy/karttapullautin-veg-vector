@@ -256,7 +256,7 @@ impl Config {
         let pnorthlineswidth: usize = parse_typed(gs, "northlineswidth", 0)?;
 
         let processes: u64 = parse_typed(gs, "processes", 2)?;
-        let batch_header_threads: usize = parse_typed(gs, "batch_header_threads", 1)?;
+        let batch_header_threads: usize = parse_typed(gs, "batch_header_threads", 4)?;
         if !(1..=16).contains(&batch_header_threads) {
             return Err("Value of `batch_header_threads` must be between 1 and 16".into());
         }
@@ -698,7 +698,7 @@ mod test {
 
         let config = Config::from_file(&path).unwrap();
         assert_eq!(config.processes, 2);
-        assert_eq!(config.batch_header_threads, 1);
+        assert_eq!(config.batch_header_threads, 4);
         assert_eq!(config.las_header_warning_tolerance, 1.0);
         assert!(!config.savetempfiles);
         assert!(!config.savetempfolders);
