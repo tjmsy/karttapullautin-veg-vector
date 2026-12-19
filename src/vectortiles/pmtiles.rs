@@ -368,8 +368,13 @@ impl TileReader {
             leaf,
         } = self;
         let mut in_leaf = false;
+        let mut visited = Vec::new();
         loop {
-            let dir = if in_leaf { &leaf.as_ref().unwrap().2 } else { &*root };
+            let dir = if in_leaf {
+                &leaf.as_ref().unwrap().2
+            } else {
+                &*root
+            };
             let i = dir.partition_point(|entry| entry.tile_id <= tile);
             let Some(i) = i.checked_sub(1) else {
                 return Ok(None);
@@ -393,6 +398,11 @@ impl TileReader {
                 )?;
                 return Ok(Some(data));
             }
+            let location = (e.offset, e.length);
+            if visited.contains(&location) {
+                return Err(invalid_archive("cyclic PMTiles directory reference"));
+            }
+            visited.push(location);
             if !matches!(leaf.as_ref(), Some((offset, length, _)) if *offset == e.offset && *length == e.length)
             {
                 let bytes = read_gzip_region(
@@ -514,6 +524,46 @@ fn deserialize_directory(buf: &[u8]) -> std::io::Result<Vec<Entry>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reader_rejects_cyclic_directory_references() {
+        let (length, bytes) = (1..256u64)
+            .find_map(|length| {
+                let entry = Entry {
+                    tile_id: 0,
+                    offset: 0,
+                    length,
+                    run_length: 0,
+                };
+                let bytes = gzip(&serialize_directory(&[entry]));
+                (bytes.len() as u64 == length).then_some((length, bytes))
+            })
+            .expect("a directory length that references itself");
+        let path =
+            std::env::temp_dir().join(format!("pmtiles_cycle_{:016x}", rand::random::<u64>()));
+        fs::write(&path, bytes).unwrap();
+        let mut reader = TileReader {
+            file: File::open(&path).unwrap(),
+            archive_len: length,
+            root: vec![Entry {
+                tile_id: 0,
+                offset: 0,
+                length,
+                run_length: 0,
+            }],
+            leaves_offset: 0,
+            leaves_length: length,
+            tiles_offset: 0,
+            tiles_length: 0,
+            leaf: None,
+        };
+        assert_eq!(
+            reader.read_tile(0).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        drop(reader);
+        fs::remove_file(path).unwrap();
+    }
 
     fn test_header() -> Header {
         Header {
