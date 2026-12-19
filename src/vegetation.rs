@@ -194,38 +194,55 @@ fn apply_point_updates<U: Send>(
     fs: &impl FileSystem,
     path: &Path,
     stored: Option<PointRecords<'_>>,
+    stage: &str,
     map: impl Fn(usize, &XyzRecord) -> U + Sync,
     mut apply: impl FnMut(U),
 ) -> Result<(), Box<dyn Error>> {
     let mut updates = Vec::new();
     let mut first = 0;
+    let profile = log::log_enabled!(log::Level::Debug);
+    let mut map_time = std::time::Duration::ZERO;
+    let mut apply_time = std::time::Duration::ZERO;
     let mut run = |block: &[XyzRecord]| {
+        let started = profile.then(std::time::Instant::now);
         let base = first;
         block
             .par_iter()
             .enumerate()
             .map(|(offset, record)| map(base + offset, record))
             .collect_into_vec(&mut updates);
+        if let Some(started) = started {
+            map_time += started.elapsed();
+        }
+        let started = profile.then(std::time::Instant::now);
         updates.drain(..).for_each(&mut apply);
+        if let Some(started) = started {
+            apply_time += started.elapsed();
+        }
         first += block.len();
     };
     if let Some(points) = stored {
         points
             .slices()
             .flat_map(|slice| slice.chunks(UPDATE_BLOCK_POINTS))
-            .for_each(run);
-        return Ok(());
-    }
-    let mut reader = XyzInternalReader::new(fs.open(path)?)?;
-    let mut block = Vec::with_capacity(UPDATE_BLOCK_POINTS);
-    while let Some(chunk) = reader.next_chunk()? {
-        block.extend_from_slice(chunk);
-        if block.len() >= UPDATE_BLOCK_POINTS {
-            run(&block);
-            block.clear();
+            .for_each(&mut run);
+    } else {
+        let mut reader = XyzInternalReader::new(fs.open(path)?)?;
+        let mut block = Vec::with_capacity(UPDATE_BLOCK_POINTS);
+        while let Some(chunk) = reader.next_chunk()? {
+            block.extend_from_slice(chunk);
+            if block.len() >= UPDATE_BLOCK_POINTS {
+                run(&block);
+                block.clear();
+            }
         }
+        run(&block);
     }
-    run(&block);
+    drop(run);
+    if profile {
+        log::debug!("vegetation point updates {stage}: points={first} map_ms={:.3} apply_ms={:.3}",
+            map_time.as_secs_f64() * 1000.0, apply_time.as_secs_f64() * 1000.0);
+    }
     Ok(())
 }
 
@@ -483,6 +500,7 @@ fn makevege_impl(
         fs,
         &xyz_file_in,
         points,
+        "first pass",
         |i, r| {
             let water = collect_water.then(|| {
                 let cell = water_cell(r.x, r.y, xmin, ymax);
@@ -522,8 +540,12 @@ fn makevege_impl(
                 if hit.h > *t {
                     *t = hit.h;
                 }
-                yhit[hit.cell] += hit.yellow;
-                noyhit[hit.cell] += hit.other;
+                if hit.yellow != 0 {
+                    yhit[hit.cell] += hit.yellow;
+                }
+                if hit.other != 0 {
+                    noyhit[hit.cell] += hit.other;
+                }
             }
         },
     )?;
@@ -561,6 +583,7 @@ fn makevege_impl(
             fs,
             &xyz_file_in,
             points,
+            "second pass",
             |i, r| {
                 if !thinned(i) {
                     return None;
@@ -643,7 +666,9 @@ fn makevege_impl(
                 let Some(hit) = hit else {
                     return;
                 };
-                firsthit[hit.cell] += hit.first;
+                if hit.first != 0 {
+                    firsthit[hit.cell] += hit.first;
+                }
                 if let Some((cell, ugg, count)) = hit.undergrowth {
                     let ug_entry = &mut ug[cell];
                     if count > 0 {
@@ -652,11 +677,15 @@ fn makevege_impl(
                         ug_entry.ugg += ugg;
                     }
                 }
-                ghit[hit.cell] += hit.ground;
+                if hit.ground != 0 {
+                    ghit[hit.cell] += hit.ground;
+                }
                 if let Some(green) = hit.green {
                     greenhit[hit.cell] += green;
                 }
-                highit[hit.cell] += hit.high;
+                if hit.high != 0 {
+                    highit[hit.cell] += hit.high;
+                }
             },
         )
     };
