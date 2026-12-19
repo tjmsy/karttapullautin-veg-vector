@@ -415,9 +415,7 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Sync + Clone + 'static>
                                         Entry::Occupied(e) => e.into_mut(),
                                         Entry::Vacant(e) => e.insert(PointStage::new(point_budget.as_ref(), open)?),
                                     };
-                                    if let Some(reason) = writer.append(&routed_sets[index], open)? {
-                                        reason.log(&to_file.path);
-                                    }
+                                    writer.append(&routed_sets[index], &to_file.path, open)?;
                                     if let Some(started) = write_started {
                                         let elapsed = started.elapsed();
                                         write_time += elapsed;
@@ -477,9 +475,7 @@ pub fn launch_threads_for_targets<F: FileSystem + Send + Sync + Clone + 'static>
                                     };
 
                                     // write all at once
-                                    if let Some(reason) = writer.append(&records, open)? {
-                                        reason.log(&to_file.path);
-                                    }
+                                    writer.append(&records, &to_file.path, open)?;
                                     if let Some(started) = write_started {
                                         let elapsed = started.elapsed();
                                         write_time += elapsed;
@@ -731,18 +727,22 @@ fn checked_image_dimension(pixels: f64) -> anyhow::Result<u32> {
 /// Later stages then skip another read of `xyztemp.xyz.bin`.
 struct ReusedPoints {
     points: Option<Vec<XyzRecord>>,
+    max_points: usize,
 }
 
 impl ReusedPoints {
     fn new() -> Self {
         Self {
             points: Some(Vec::new()),
+            max_points: (contours::REUSABLE_POINT_MAX_BYTES / size_of::<XyzRecord>() as u64)
+                as usize,
         }
     }
 
     fn from_vec(points: Vec<XyzRecord>) -> Self {
         Self {
             points: Some(points),
+            ..Self::new()
         }
     }
 
@@ -753,11 +753,13 @@ impl ReusedPoints {
         let Some(points) = &mut self.points else {
             return;
         };
-        let Some(capacity) = contours::reusable_point_capacity(count) else {
+        let Some(capacity) = contours::reusable_point_capacity(count)
+            .filter(|&capacity| capacity <= self.max_points)
+        else {
             self.points = None;
             return;
         };
-        if points.try_reserve_exact(capacity).is_err() {
+        if points.try_reserve_exact(capacity.saturating_sub(points.len())).is_err() {
             self.points = None;
         }
     }
@@ -768,14 +770,20 @@ impl ReusedPoints {
         let Some(points) = &mut self.points else {
             return false;
         };
-        if points.len() == points.capacity()
-            && contours::reusable_point_capacity((points.len() as u64).saturating_add(1)).is_none()
-        {
+        if points.len() >= self.max_points {
             return false;
         }
-        let next = (points.len() as u64).saturating_add(1);
-        if contours::reusable_point_capacity(next).is_none() {
-            return false;
+        if points.len() == points.capacity() {
+            // Bound geometric growth by the reuse limit and spill if allocation
+            // fails, retaining the existing points for the file writer.
+            let capacity = points
+                .len()
+                .saturating_mul(2)
+                .max(1024)
+                .min(self.max_points);
+            if points.try_reserve_exact(capacity - points.len()).is_err() {
+                return false;
+            }
         }
         points.push(record);
         true
@@ -1952,24 +1960,35 @@ mod tests {
         use crate::io::xyz::XyzInternalReader;
         use std::io::Cursor;
 
-        let first = XyzRecord {
-            x: 1.0,
-            ..Default::default()
+        let records: Vec<_> = (0..4)
+            .map(|x| XyzRecord {
+                x: f64::from(x),
+                ..Default::default()
+            })
+            .collect();
+        let mut retained = ReusedPoints {
+            max_points: 2,
+            ..ReusedPoints::new()
         };
-        let second = XyzRecord {
-            x: 2.0,
-            ..Default::default()
-        };
-        let mut retained = ReusedPoints::from_vec(vec![first]);
-        let mut writer = Some(retained.spill(|| Ok(Cursor::new(Vec::new()))).unwrap());
+        let mut writer = None;
         retained
-            .store(second, &mut writer, || unreachable!())
+            .store(records[0], &mut writer, || unreachable!())
+            .unwrap();
+        retained
+            .store(records[1], &mut writer, || unreachable!())
+            .unwrap();
+        assert!(writer.is_none());
+        retained
+            .store(records[2], &mut writer, || Ok(Cursor::new(Vec::new())))
+            .unwrap();
+        retained
+            .store(records[3], &mut writer, || unreachable!())
             .unwrap();
         assert!(retained.into_vec().is_none());
 
         let bytes = writer.as_mut().unwrap().finish().unwrap().into_inner();
         let mut reader = XyzInternalReader::new(Cursor::new(bytes)).unwrap();
-        assert_eq!(reader.next_chunk().unwrap().unwrap(), &[first, second]);
+        assert_eq!(reader.next_chunk().unwrap().unwrap(), records);
         assert!(reader.next_chunk().unwrap().is_none());
     }
 

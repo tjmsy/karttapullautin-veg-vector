@@ -128,14 +128,16 @@ impl<W: Write + Seek> XyzInternalWriter<W> {
         self.records_written.to_bytes(&mut inner)?;
 
         // log statistics about the written records
-        if let Some(start) = self.start {
+        if let Some(start) = self.start
+            && self.records_written > 0
+        {
             let elapsed = start.elapsed();
             debug!(
                 "Wrote {} records in {:.2?} ({:.2?}/record, {:.3}M records/s, {:.2}MB/s)",
                 self.records_written,
                 elapsed,
-                elapsed / self.records_written as u32,
-                self.records_written as f64 / (10e6 * elapsed.as_secs_f64()),
+                    elapsed.div_f64(self.records_written as f64),
+                    self.records_written as f64 / (1_000_000.0 * elapsed.as_secs_f64()),
                 self.records_written as f64 * size_of::<XyzRecord>() as f64
                     / (1024.0 * 1024.0 * elapsed.as_secs_f64()),
             );
@@ -147,7 +149,11 @@ impl<W: Write + Seek> XyzInternalWriter<W> {
 impl<W: Write + Seek> Drop for XyzInternalWriter<W> {
     fn drop(&mut self) {
         if self.inner.is_some() {
-            self.finish().expect("failed to finish writer in Drop");
+            // Explicit finish reports errors to the caller. Drop must remain
+            // safe during unwinding or after a failed disk write.
+            if let Err(error) = self.finish() {
+                log::warn!("failed to finish XYZ writer during drop: {error}");
+            }
         }
     }
 }
@@ -263,11 +269,40 @@ pub fn visit_slice_or<R: Read>(
 
 #[cfg(test)]
 mod test {
-    use std::io::Cursor;
+    use std::io::{self, Cursor, Seek, SeekFrom, Write};
 
     use crate::io::xyz::XyzRecord;
 
     use super::*;
+
+    struct FailedWrites(Cursor<Vec<u8>>);
+
+    impl Write for FailedWrites {
+        fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("simulated disk failure"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for FailedWrites {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            self.0.seek(position)
+        }
+    }
+
+    #[test]
+    fn failed_writes_do_not_panic_when_the_writer_is_dropped() {
+        let mut writer = XyzInternalWriter::new(FailedWrites(Cursor::new(Vec::new())));
+        assert!(writer.write_records(&[XyzRecord::default()]).is_err());
+        drop(writer);
+
+        let mut writer = XyzInternalWriter::new(FailedWrites(Cursor::new(Vec::new())));
+        assert!(writer.write_records(&[XyzRecord::default()]).is_err());
+        assert!(writer.finish().is_err());
+    }
 
     #[test]
     fn test_writer_reader_many() {

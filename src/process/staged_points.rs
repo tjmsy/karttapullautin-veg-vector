@@ -108,12 +108,12 @@ impl StagedPoints {
             return Err(SpillReason::Allocation { requested: bytes });
         }
         let actual = chunk.capacity() * size_of::<XyzRecord>();
-        if actual > bytes {
-            if let Err(reason) = self.budget.claim(actual - bytes) {
-                drop(chunk);
-                self.budget.used.fetch_sub(bytes, Relaxed);
-                return Err(reason);
-            }
+        if actual > bytes
+            && let Err(reason) = self.budget.claim(actual - bytes)
+        {
+            drop(chunk);
+            self.budget.used.fetch_sub(bytes, Relaxed);
+            return Err(reason);
         }
         self.charged += actual;
         chunk.extend_from_slice(records);
@@ -148,24 +148,23 @@ impl<W: Write + Seek> PointStage<W> {
     pub(super) fn append(
         &mut self,
         records: &[XyzRecord],
+        input: &Path,
         open: impl FnOnce() -> io::Result<W>,
-    ) -> io::Result<Option<SpillReason>> {
+    ) -> io::Result<()> {
         match self {
-            Self::File(writer) => {
-                writer.write_records(records)?;
-                Ok(None)
-            }
+            Self::File(writer) => writer.write_records(records),
             Self::Memory(points) => {
                 if let Err(reason) = points.append(records) {
+                    // Report the cause even if opening or writing the file fails.
+                    reason.log(input);
                     let mut writer = XyzInternalWriter::new(open()?);
                     for chunk in &points.chunks {
                         writer.write_records(chunk)?;
                     }
                     writer.write_records(records)?;
                     *self = Self::File(writer);
-                    return Ok(Some(reason));
                 }
-                Ok(None)
+                Ok(())
             }
         }
     }
@@ -196,6 +195,7 @@ mod tests {
         let bytes = size_of::<XyzRecord>();
         let budget = Arc::new(PointBudget::new(6 * bytes));
         let open = || Ok(Cursor::new(Vec::new()));
+        let input = Path::new("test.las");
         let points: Vec<_> = (0..7)
             .map(|i| XyzRecord {
                 x: i as f64,
@@ -203,23 +203,27 @@ mod tests {
             })
             .collect();
         let mut first = PointStage::new(Some(&budget), open).unwrap();
-        first.append(&points[..3], open).unwrap();
+        first.append(&points[..3], input, open).unwrap();
         let cloud = first.finish().unwrap().unwrap();
         assert!(cloud.records().iter().eq(points[..3].iter()));
         assert_eq!(budget.used.load(Relaxed), 3 * bytes);
 
         let mut second = PointStage::new(Some(&budget), open).unwrap();
-        second.append(&points[3..5], open).unwrap();
+        second.append(&points[3..5], input, open).unwrap();
+        let PointStage::Memory(staged) = &mut second else {
+            panic!("second cloud should still be in memory");
+        };
         assert_eq!(
-            second.append(&points[5..], open).unwrap(),
-            Some(SpillReason::Budget {
+            staged.append(&points[5..]),
+            Err(SpillReason::Budget {
                 requested: 2 * bytes,
                 used: 5 * bytes,
                 limit: 6 * bytes,
             })
         );
+        second.append(&points[5..], input, open).unwrap();
         assert_eq!(budget.used.load(Relaxed), 3 * bytes);
-        assert_eq!(second.append(&[], open).unwrap(), None);
+        second.append(&[], input, open).unwrap();
         let PointStage::File(mut writer) = second else {
             panic!("second cloud exceeded the available budget");
         };
