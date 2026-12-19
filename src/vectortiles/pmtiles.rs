@@ -101,9 +101,9 @@ pub struct Header {
 }
 
 /// Root directory (gzip) and leaf directories (gzip, concatenated) for the entries
-fn build_directories(entries: &[Entry]) -> (Vec<u8>, Vec<u8>) {
+fn build_directories(entries: &[Entry], root_budget: usize) -> (Vec<u8>, Vec<u8>) {
     let root = gzip(&serialize_directory(entries));
-    if root.len() <= ROOT_BUDGET {
+    if root.len() <= root_budget {
         return (root, Vec::new());
     }
     let mut leaf_size = 4096usize;
@@ -121,7 +121,7 @@ fn build_directories(entries: &[Entry]) -> (Vec<u8>, Vec<u8>) {
             leaves.extend_from_slice(&leaf);
         }
         let root = gzip(&serialize_directory(&root_entries));
-        if root.len() <= ROOT_BUDGET {
+        if root.len() <= root_budget {
             return (root, leaves);
         }
         leaf_size = (leaf_size as f64 * 1.2) as usize;
@@ -223,11 +223,20 @@ impl PmtilesWriter {
     }
 
     /// Writes the archive. `metadata_json` is the JSON metadata (it is compressed here).
-    pub fn finish(mut self, header: &Header, metadata_json: &str) -> std::io::Result<()> {
+    pub fn finish(self, header: &Header, metadata_json: &str) -> std::io::Result<()> {
+        self.finish_with_budget(header, metadata_json, ROOT_BUDGET)
+    }
+
+    fn finish_with_budget(
+        mut self,
+        header: &Header,
+        metadata_json: &str,
+        root_budget: usize,
+    ) -> std::io::Result<()> {
         self.tiles.flush()?;
         drop(self.tiles);
 
-        let (root, leaves) = build_directories(&self.entries);
+        let (root, leaves) = build_directories(&self.entries, root_budget);
         let metadata = gzip(metadata_json.as_bytes());
 
         let root_offset = HEADER_LEN as u64;
@@ -297,59 +306,107 @@ impl PmtilesWriter {
 
 /// Reads one tile back without loading the full archive into memory.
 pub fn read_tile(path: &Path, tile: u64) -> std::io::Result<Option<Vec<u8>>> {
-    let mut file = File::open(path)?;
-    let archive_len = file.metadata()?.len();
-    let mut header = [0; HEADER_LEN];
-    file.read_exact(&mut header)?;
-    if &header[..7] != b"PMTiles" || header[7] != 3 {
-        return Err(invalid_archive("expected a PMTiles v3 archive"));
-    }
-    let u64_at = |offset: usize| u64::from_le_bytes(header[offset..offset + 8].try_into().unwrap());
-    let (root_offset, root_length) = (u64_at(8), u64_at(16));
-    let (leaves_offset, leaves_length) = (u64_at(40), u64_at(48));
-    let (tiles_offset, tiles_length) = (u64_at(56), u64_at(64));
-    let root = read_gzip_region(
-        &mut file,
-        root_offset,
-        root_length,
-        0,
-        archive_len,
-        root_length,
-    )?;
-    let mut dir = deserialize_directory(&root)?;
-    loop {
-        let i = dir.partition_point(|entry| entry.tile_id <= tile);
-        let Some(i) = i.checked_sub(1) else {
-            return Ok(None);
-        };
-        let e = &dir[i];
-        if e.run_length > 0 {
-            let run_end = e
-                .tile_id
-                .checked_add(e.run_length)
-                .ok_or_else(|| invalid_archive("PMTiles tile run overflows its id"))?;
-            if tile >= run_end {
-                return Ok(None);
-            }
-            let data = read_gzip_region(
-                &mut file,
-                tiles_offset,
-                tiles_length,
-                e.offset,
-                archive_len,
-                e.length,
-            )?;
-            return Ok(Some(data));
+    TileReader::open(path)?.read_tile(tile)
+}
+
+/// Reuses the root and most recently visited leaf when reading multiple tiles.
+struct TileReader {
+    file: File,
+    archive_len: u64,
+    root: Vec<Entry>,
+    leaves_offset: u64,
+    leaves_length: u64,
+    tiles_offset: u64,
+    tiles_length: u64,
+    leaf: Option<(u64, u64, Vec<Entry>)>,
+}
+
+impl TileReader {
+    fn open(path: &Path) -> std::io::Result<Self> {
+        let mut file = File::open(path)?;
+        let archive_len = file.metadata()?.len();
+        let mut header = [0; HEADER_LEN];
+        file.read_exact(&mut header)?;
+        if &header[..7] != b"PMTiles" || header[7] != 3 {
+            return Err(invalid_archive("expected a PMTiles v3 archive"));
         }
-        let leaf = read_gzip_region(
+        let u64_at =
+            |offset: usize| u64::from_le_bytes(header[offset..offset + 8].try_into().unwrap());
+        let (root_offset, root_length) = (u64_at(8), u64_at(16));
+        let (leaves_offset, leaves_length) = (u64_at(40), u64_at(48));
+        let (tiles_offset, tiles_length) = (u64_at(56), u64_at(64));
+        let root = read_gzip_region(
             &mut file,
+            root_offset,
+            root_length,
+            0,
+            archive_len,
+            root_length,
+        )?;
+        let root = deserialize_directory(&root)?;
+        Ok(Self {
+            file,
+            archive_len,
+            root,
             leaves_offset,
             leaves_length,
-            e.offset,
+            tiles_offset,
+            tiles_length,
+            leaf: None,
+        })
+    }
+
+    fn read_tile(&mut self, tile: u64) -> std::io::Result<Option<Vec<u8>>> {
+        let Self {
+            file,
             archive_len,
-            e.length,
-        )?;
-        dir = deserialize_directory(&leaf)?;
+            root,
+            leaves_offset,
+            leaves_length,
+            tiles_offset,
+            tiles_length,
+            leaf,
+        } = self;
+        let mut in_leaf = false;
+        loop {
+            let dir = if in_leaf { &leaf.as_ref().unwrap().2 } else { &*root };
+            let i = dir.partition_point(|entry| entry.tile_id <= tile);
+            let Some(i) = i.checked_sub(1) else {
+                return Ok(None);
+            };
+            let e = dir[i].clone();
+            if e.run_length > 0 {
+                let run_end = e
+                    .tile_id
+                    .checked_add(e.run_length)
+                    .ok_or_else(|| invalid_archive("PMTiles tile run overflows its id"))?;
+                if tile >= run_end {
+                    return Ok(None);
+                }
+                let data = read_gzip_region(
+                    file,
+                    *tiles_offset,
+                    *tiles_length,
+                    e.offset,
+                    *archive_len,
+                    e.length,
+                )?;
+                return Ok(Some(data));
+            }
+            if !matches!(leaf.as_ref(), Some((offset, length, _)) if *offset == e.offset && *length == e.length)
+            {
+                let bytes = read_gzip_region(
+                    file,
+                    *leaves_offset,
+                    *leaves_length,
+                    e.offset,
+                    *archive_len,
+                    e.length,
+                )?;
+                *leaf = Some((e.offset, e.length, deserialize_directory(&bytes)?));
+            }
+            in_leaf = true;
+        }
     }
 }
 
@@ -589,10 +646,21 @@ mod tests {
 
     #[test]
     fn writes_and_reads_back_with_and_without_leaf_directories() {
+        // A smaller root budget exercises the same leaf construction path.
+        check_archive_round_trip(5_000, 100);
+    }
+
+    #[test]
+    #[ignore = "large archive stress test; run with --ignored"]
+    fn large_archive_round_trip_with_production_budget() {
+        check_archive_round_trip(150_000, ROOT_BUDGET);
+    }
+
+    fn check_archive_round_trip(large_count: u32, root_budget: usize) {
         let dir = std::env::temp_dir().join(format!("pmtiles_test_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let header = test_header();
-        for (name, n) in [("small", 50u32), ("large", 150_000)] {
+        for (name, n) in [("small", 50u32), ("large", large_count)] {
             let path = dir.join(format!("{name}.pmtiles"));
             let mut w = PmtilesWriter::create(&path).unwrap();
             let mut ids: Vec<(u64, u32)> = (0..n)
@@ -610,14 +678,21 @@ mod tests {
                 )
                 .unwrap();
             }
-            w.finish(&header, "{\"name\":\"test\"}").unwrap();
+            let budget = if name == "small" {
+                ROOT_BUDGET
+            } else {
+                root_budget
+            };
+            w.finish_with_budget(&header, "{\"name\":\"test\"}", budget)
+                .unwrap();
             let bytes = std::fs::read(&path).unwrap();
             assert_eq!(&bytes[..7], b"PMTiles");
             assert_eq!(bytes[7], 3);
             let leaves_len = u64::from_le_bytes(bytes[48..56].try_into().unwrap());
             assert_eq!(leaves_len > 0, name == "large", "{name}: leaf directories");
+            let mut reader = TileReader::open(&path).unwrap();
             for (id, i) in ids.iter().step_by(97) {
-                let data = read_tile(&path, *id).unwrap().expect("tile present");
+                let data = reader.read_tile(*id).unwrap().expect("tile present");
                 assert_eq!(
                     data,
                     format!(
@@ -627,7 +702,8 @@ mod tests {
                     .as_bytes()
                 );
             }
-            assert_eq!(read_tile(&path, tile_id(14, 1, 1)).unwrap(), None);
+            assert_eq!(reader.read_tile(tile_id(14, 1, 1)).unwrap(), None);
+            drop(reader);
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
