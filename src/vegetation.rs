@@ -595,7 +595,13 @@ fn makevege_impl(
                 let r4 = r.number_of_returns;
                 let r5 = r.return_number;
 
-                let thelele = hmap.interpolate(x, y);
+                // In tile-only mode ground-class points need no relative height:
+                // they take the ground branch and have no undergrowth update.
+                let thelele = if vegetation_tiles_only && r3 == 2 {
+                    0.0
+                } else {
+                    hmap.interpolate(x, y)
+                };
                 let hh = h - thelele;
                 let undergrowth = (!vegetation_tiles_only).then(|| {
                     let (ugg, ug) = if hh <= 1.2 {
